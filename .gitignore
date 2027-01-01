@@ -1,11 +1,31 @@
-__pycache__/
-venv/
-.idea/
-*.pyc
-*.pyo
-*.bak
-
-# Personal files
+# Personal files: credentials and selling progress
 config.json
 blacklist/seen.json
 blacklist/blacklist.json
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+env/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Editors and system files
+.idea/
+.vscode/
+.claude/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Temporary files
+*.bak
+*.log
+*.tmp

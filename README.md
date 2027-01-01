@@ -19,8 +19,8 @@ Sells your Roblox Limiteds for you. AutoSeller checks the current offers, sugges
 You need [Python 3.11 or newer](https://www.python.org/downloads/).
 
 ```
-git clone https://github.com/deadlysilencee/AutoSeller.git
-cd AutoSeller
+git clone https://github.com/deadlysilencee/auto-seller.git
+cd auto-seller
 python -m pip install -r requirements.txt
 python main.py
 ```
@@ -88,3 +88,7 @@ python -m unittest discover -s tests
 ## Help
 
 Discord: `deadlysilence._`
+
+## License
+
+[MIT](LICENSE)

@@ -1,0 +1,12 @@
+# Store text with LF and check it out with the line endings of the system
+* text=auto
+
+*.py   text diff=python
+*.md   text diff=markdown
+*.json text
+*.txt  text
+
+*.png  binary
+*.jpg  binary
+*.gif  binary
+*.ico  binary

@@ -12,7 +12,7 @@ TITLE = r"""  ___        _        _____      _ _
 """
 
 FAILED_IMAGE_URL = "https://i.ibb.co/Cs3Wvgb/7189017466763a9ed8874824aceba073.png"
-URL_REPOSITORY = "https://github.com/deadlysilencee/AutoSeller"
+URL_REPOSITORY = "https://github.com/deadlysilencee/auto-seller"
 
 WEBHOOK_PATTERN = re.compile(r"https://(?:canary\.|ptb\.)?discord(?:app)?\.com/api/webhooks/\d+/[\w-]+")
 
