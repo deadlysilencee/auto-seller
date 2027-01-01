@@ -8,12 +8,15 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from .mailbox import MailboxError
 from .visuals import Display
 
 ClientSession = aiohttp.ClientSession
 COOKIE_NAME = ".ROBLOSECURITY"
 USER_URL = "https://users.roblox.com/v1/users/authenticated"
+# Roblox's "Log out of all other sessions". It answers with a new cookie for this session.
+RENEW_URL = "https://auth.roblox.com/v1/logoutfromallsessionsandreauthenticate"
+# The API describes two-step methods as numbers, and Roblox's own pages use names.
+TWO_STEP_METHODS = ("email", "sms", "authenticator", "recoverycode", "securitykey", "crossdevice", "password", "passkey")
 logger = logging.getLogger(__name__)
 
 
@@ -26,17 +29,18 @@ class AccountError(RobloxError):
 
 
 class Auth:
-    def __init__(self, cookie: str, mailbox=None, authenticator=None):
+    def __init__(self, cookie: str, authenticator=None):
         self.cookie = cookie
-        self.mailbox = mailbox
         self.authenticator = authenticator
         # save_cookie(old, new) stores a cookie renewed by Roblox. find_cookie(rejected) waits for a working one
         # after the current cookie has died and returns None to give up.
         self.save_cookie = None
         self.find_cookie = None
         self.user_id = None
+        self.user_name = None
         self.csrf_token = None
         self._resume_at = {}
+        self._waiting_until = 0
         self._confirm_lock = asyncio.Lock()
         self._cookie_lock = asyncio.Lock()
         self.session = ClientSession(
@@ -48,6 +52,11 @@ class Auth:
 
     async def close_session(self):
         await self.session.close()
+
+    @property
+    def quota_wait(self):
+        """Seconds until the latest request held back by a Roblox quota goes out, or 0."""
+        return max(0, self._waiting_until - monotonic())
 
     @staticmethod
     def _reset_delay(headers):
@@ -75,7 +84,7 @@ class Auth:
                 body = body.get("message") or body.get("errorMessage") or body.get("title")
         return body.strip() if isinstance(body, str) and body.strip() else response.reason
 
-    async def _confirm(self, challenge_id, encoded_metadata):
+    async def _confirm(self, challenge_id, encoded_metadata, cookie):
         """Pass a two-step challenge with the owner's code and return headers for the retry."""
         try:
             metadata = json.loads(base64.b64decode(encoded_metadata))
@@ -85,32 +94,26 @@ class Auth:
             raise AccountError("Roblox sent a verification request AutoSeller cannot read. "
                                "Confirm the action on Roblox.") from error
 
-        source = "authenticator" if self.authenticator else "email"
-        code_url = f"https://twostepverification.roblox.com/v1/users/{self.user_id}/challenges/{source}"
-
-        async def send_code():
-            await self.request("POST", f"{code_url}/send-code", json=challenge, confirm=False)
-
+        verify_url = f"https://twostepverification.roblox.com/v1/users/{self.user_id}/challenges/authenticator/verify"
         async with self._confirm_lock:
-            Display.info(f"Roblox asked for a verification code. Getting it from the {source}")
+            Display.info("Roblox asked for a verification code. Getting it from the authenticator")
             try:
-                code = await (self.authenticator.next_code() if self.authenticator
-                              else self.mailbox.code_after(send_code))
-                verified = await self.request("POST", f"{code_url}/verify", json={**challenge, "code": code},
-                                              confirm=False)
+                code = await self.authenticator.next_code()
+                verified = await self.request("POST", verify_url, json={**challenge, "code": code},
+                                              confirm=False, cookie=cookie)
                 answer = json.dumps({"verificationToken": verified["verificationToken"],
                                      "rememberDevice": False, **challenge})
                 following = await self.request("POST", "https://apis.roblox.com/challenge/v1/continue", json={
                     "challengeId": challenge_id, "challengeType": "twostepverification",
                     "challengeMetadata": answer,
-                }, confirm=False)
-            except (RobloxError, MailboxError, KeyError, TypeError) as error:
-                advice = " Check the setup key and that this computer's clock is correct." if self.authenticator else ""
-                raise AccountError(f"Could not confirm the action with the {source} code: {error}.{advice}") from error
+                }, confirm=False, cookie=cookie)
+            except (RobloxError, KeyError, TypeError) as error:
+                raise AccountError(f"Could not confirm the action with the authenticator code: {error}. Check the "
+                                   "setup key and that this computer's clock is correct.") from error
         if following and following.get("challengeType"):
-            raise AccountError(f"Roblox asked for another check ({following['challengeType']}) after the {source} code. "
-                               "Complete it on Roblox.")
-        Display.success(f"Confirmed the action with the {source} code")
+            raise AccountError(f"Roblox asked for another check ({following['challengeType']}) after the "
+                               "authenticator code. Complete it on Roblox.")
+        Display.success("Confirmed the action with the authenticator code")
         return {"rblx-challenge-id": challenge_id, "rblx-challenge-type": "twostepverification",
                 "rblx-challenge-metadata": base64.b64encode(answer.encode()).decode()}
 
@@ -126,35 +129,65 @@ class Auth:
         if self.save_cookie:
             self.save_cookie(used, renewed.value)
 
-    async def _cookie_owner(self, cookie):
+    async def cookie_owner(self, cookie):
+        """Return the account the cookie belongs to, or None when Roblox rejects it."""
         try:
-            return (await self.request("GET", USER_URL, cookie=cookie))["id"]
+            return await self.request("GET", USER_URL, cookie=cookie)
         except AccountError:
             return None
+
+    async def renew_cookie(self):
+        """Sign out every other session of the account and switch to the new cookie Roblox sends."""
+        # Requests the old cookie fails for meanwhile wait for this lock, and then repeat with the new one.
+        async with self._cookie_lock:
+            used = self.cookie
+            await self.request("POST", RENEW_URL, json={}, cookie=used)
+            if self.cookie == used:
+                raise RobloxError("Roblox sent no new cookie. The current one stays in use")
+            self.csrf_token = None
+
+    async def authenticator_enabled(self):
+        """Return whether the account uses an authenticator app, or None when that is unknown."""
+        try:
+            settings = await self.request(
+                "GET", f"https://twostepverification.roblox.com/v1/users/{self.user_id}/configuration")
+            methods = {}
+            for method in settings["methods"]:
+                kind = method["mediaType"]
+                methods[TWO_STEP_METHODS[kind] if type(kind) is int else kind.casefold()] = method["enabled"]
+        except (RobloxError, LookupError, TypeError, AttributeError):
+            return None
+        return bool(methods.get("authenticator")) if methods.keys() <= set(TWO_STEP_METHODS) else None
 
     async def _replace_cookie(self, expired):
         """Return True after switching cookies, or False when Roblox still accepts the current one."""
         async with self._cookie_lock:
             if self.cookie != expired:
                 return True
-            if await self._cookie_owner(expired) is not None:
+            if await self.cookie_owner(expired) is not None:
                 return self.cookie != expired
             rejected = {expired}
             while self.find_cookie and (cookie := await self.find_cookie(rejected)):
                 try:
-                    owner = await self._cookie_owner(cookie)
+                    owner = await self.cookie_owner(cookie)
                 except RobloxError as error:
                     Display.error(f"Could not check the new cookie: {error}")
                     await asyncio.sleep(5)
                     continue
-                if owner is not None and self.user_id in (None, owner):
-                    self.cookie, self.csrf_token = cookie, None
+                if owner is not None and self.user_id in (None, owner["id"]):
+                    self.use_cookie(cookie)
                     Display.success("The new Roblox cookie works. Continuing")
                     return True
                 rejected.add(cookie)
                 Display.error("Roblox rejected the new cookie" if owner is None
                               else "The new cookie belongs to another Roblox account")
-        raise AccountError("The Roblox cookie is invalid or expired. Update ROBLOX_COOKIE or Cookie in config.json.")
+        raise AccountError("The Roblox cookie is invalid or expired. Start AutoSeller again to enter a new one.")
+
+    def use_cookie(self, cookie):
+        """Switch to a cookie that has been checked, and save it."""
+        previous, self.cookie, self.csrf_token = self.cookie, cookie, None
+        if self.save_cookie and cookie != previous:
+            self.save_cookie(previous, cookie)
 
     async def request(self, method, url, *, confirm=True, cookie=None, **kwargs):
         target = urlsplit(url)
@@ -170,6 +203,7 @@ class Auth:
         confirmation = {}
         while True:
             while (wait := self._resume_at.get(bucket, 0) - monotonic()) > 0:
+                self._waiting_until = monotonic() + wait
                 if wait >= 2:
                     logger.warning("Waiting %.1f seconds for the Roblox %s quota", wait, bucket[-1])
                 await asyncio.sleep(wait)
@@ -233,21 +267,20 @@ class Auth:
             if challenge_type == "forceauthenticator":
                 raise AccountError("Roblox allows this action only on accounts with an authenticator app. It is not "
                                    "asking for a code yet. Turn on Authenticator App in the Roblox security settings, "
-                                   "then put its setup key into Authenticator_2FA in config.json.")
+                                   "then enter its setup key in the AutoSeller settings.")
             # Only the owner's own codes are automated. Every other check stays with the account owner.
             by_code = challenge_id and challenge_type == "twostepverification"
-            configured = self.authenticator or self.mailbox
-            if not by_code or not configured or not confirm or confirmation or method == "GET":
-                hint = " To confirm with codes automatically, set up Authenticator_2FA or Email_2FA in config.json." \
-                    if by_code and not configured else ""
+            if not by_code or not self.authenticator or not confirm or confirmation or method == "GET":
+                hint = " To confirm by itself, AutoSeller needs the setup key of your authenticator app." \
+                    if by_code and not self.authenticator else ""
                 raise AccountError("Roblox requires verification for this action (HTTP 403"
                                    f"{', ' + challenge_type if challenge_type else ''}). "
                                    f"Open the item on Roblox and follow the confirmation prompts there.{hint}")
-            confirmation = await self._confirm(challenge_id, metadata)
+            confirmation = await self._confirm(challenge_id, metadata, cookie)
 
     async def fetch_user_info(self):
         user = await self.request("GET", USER_URL)
-        self.user_id = user["id"]
+        self.user_id, self.user_name = user["id"], user.get("name")
         return self.user_id
 
     async def pages(self, url, field, **params):

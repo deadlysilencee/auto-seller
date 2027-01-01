@@ -11,7 +11,7 @@ from core.console import Click, ConsoleExit, Mouse
 from core.visuals import Display
 from main import AutoSeller
 from tests.test_console import FakeConsole
-from tests.test_marketplace import copy_row
+from tests.test_marketplace import SECRET, copy_row
 
 TODAY = datetime.now()
 HISTORY = {"recentAveragePrice": 150.4, **{
@@ -26,20 +26,27 @@ class Market:
         self.copies = {number: [dict(copy_row(f"{number}{name}"), collectibleItemId=f"item-{number}")
                                 for name in "abc"[:copies]] for number in range(1, count + 1)}
         self.lowest = dict.fromkeys(self.copies, 101)
+        self.catalog = {}
+        self.calls = []
         self.errors = {}
         self.pause = asyncio.Event()
         self.pause.set()
         self.changes = []
 
     async def request(self, method, url, params=None, json=None, **_):
+        self.calls.append(url)
         if url.endswith("/authenticated"):
-            return {"id": 42}
+            return {"id": 42, "name": "seller"}
+        if url.endswith("/users/42/configuration"):
+            return {"methods": [{"mediaType": 2, "enabled": True}]}
         if url.endswith("/inventory"):
             return {"data": [{"assetId": number} for number in self.copies], "nextPageCursor": None}
         if url.endswith("/catalog/items/details"):
             return {"data": [{"id": number, "name": f"Hat {number}", "collectibleItemId": f"item-{number}", "price": 10,
                               "creatorTargetId": 1, "totalQuantity": 1000, "unitsAvailableForConsumption": 100,
-                              "itemRestrictions": ["Collectible"]} for number in self.copies]}
+                              "itemRestrictions": ["Collectible"],
+                              **({"lowestResalePrice": self.catalog[number]} if number in self.catalog else {})}
+                             for number in self.copies if {"itemType": "Asset", "id": number} in json["items"]]}
         if url.endswith("/marketplace-items/v1/items/details"):
             return [{"itemTargetId": number, "errorCode": None, "resaleRestriction": 1} for number in self.copies]
         if "thumbnails" in url:
@@ -71,7 +78,7 @@ class SellerCase(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(settle.stop)
 
     def make(self, *events, market=None, auto=False, **size):
-        config = {"Cookie": "test", "Auto_Sell": {"Ask_Before_Sell": not auto,
+        config = {"Cookie": "test", "Authenticator_2FA": {"Secret": SECRET}, "Auto_Sell": {"Ask_Before_Sell": not auto,
                                                   "Under_Cut": {"Type": "robux", "Value": 1}}}
         self.console = FakeConsole(*events, **{"columns": 130, "lines": 50, **size})
         self.seller = AutoSeller(config, set(), set(), self.console)
@@ -104,10 +111,59 @@ class SellerCase(unittest.IsolatedAsyncioTestCase):
     async def start(self, timeout=5):
         with redirect_stdout(io.StringIO()) as printed:
             try:
-                await asyncio.wait_for(self.seller.start(), timeout)
+                async with asyncio.timeout(timeout):
+                    with self.console.session():
+                        await self.seller.start()
             finally:
                 self.printed = printed.getvalue()
         return "".join(self.console.output)
+
+
+class PriceTests(SellerCase):
+    """Most prices come from the catalog, where one request covers 100 items."""
+
+    async def open_all(self, count=6, **lowest):
+        self.make(market=Market(count=count))
+        self.market.catalog = dict.fromkeys(self.market.copies, 200)
+        self.market.calls = []
+        await self.seller.auth.fetch_user_info()
+        await self.seller._load_items()
+        return self.seller
+
+    def count(self, ending):
+        return sum(url.endswith(ending) for url in self.market.calls)
+
+    async def test_one_request_prices_every_item(self):
+        seller = await self.open_all()
+        self.assertEqual(len(await seller.plan_batch(6)), 6)
+        self.assertEqual({item.price_to_sell for item in seller.items}, {199})
+        self.assertEqual((self.count("/catalog/items/details"), self.count("/resellers")), (1, 0))
+
+    async def test_old_prices_are_renewed_together(self):
+        seller = await self.open_all()
+        self.market.catalog = dict.fromkeys(self.market.copies, 300)
+        seller.price_book.lifetime = timedelta(0)
+        seller.price_book._offers = {number: (price, when - timedelta(hours=1))
+                                     for number, (price, when) in seller.price_book._offers.items()}
+        seller.price_book.lifetime = timedelta(minutes=1)
+        planned = await seller.plan_batch(6)
+        self.assertEqual([item.price_to_sell for item in planned], [199, *[299] * 5])
+        self.assertEqual(self.count("/catalog/items/details"), 2)
+
+    async def test_items_without_offers_or_catalog_price(self):
+        self.make(market=Market(count=3))
+        self.market.catalog, self.market.calls = {1: 0, 2: 150}, []
+        await self.seller.auth.fetch_user_info()
+        await self.seller._load_items()
+        await self.seller._load_position(2)
+        # Nobody sells the first one. The catalog says nothing about the third, so its list of offers counts.
+        self.assertEqual([item.price_to_sell for item in self.seller.items], [None, 149, 100])
+        self.assertEqual(self.count("/resellers"), 1)
+
+    async def test_refresh_reads_the_exact_offers(self):
+        seller = await self.open_all()
+        await seller.refresh_item(seller.current)
+        self.assertEqual((seller.current.price_to_sell, self.count("/resellers")), (100, 1))
 
 
 class QueueTests(SellerCase):
@@ -322,7 +378,7 @@ class ConsoleSellingTests(SellerCase):
         await seller.apply_action(seller.current, "price", 120, report=self.report)
         item.picture = [[("#" * 22, "")] for _ in range(11)]
         panel = seller.console_panel
-        self.console._view = panel.view
+        self.console._screens[None] = panel.view, True
         for (columns, lines), picture, chart in (((120, 30), True, True), ((100, 30), False, True), ((80, 30), True, False),
                                                  ((80, 45), True, True), ((60, 20), False, False)):
             with self.subTest(columns=columns, lines=lines):

@@ -85,7 +85,7 @@ class ControlPanel(View):
         embed = self._make_item_embed()
         if self.seller.cookie_expired:
             embed.add_field(name="Roblox cookie expired", inline=False,
-                            value="Paste a new one into Cookie in config.json. AutoSeller will continue by itself.")
+                            value="Paste a new one into the console. AutoSeller will continue by itself.")
         return embed
 
     def _update_controls(self, item, listing):

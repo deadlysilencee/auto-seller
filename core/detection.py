@@ -1,3 +1,6 @@
+import asyncio
+from datetime import datetime, timedelta
+
 from .clients import Auth, RobloxError
 from .constants import ITEM_TYPES
 
@@ -24,6 +27,42 @@ async def get_items_details(asset_ids, auth: Auth):
             if asset_id in chunk and item.get("itemType", "Asset") == "Asset":
                 details[asset_id] = item
     return details
+
+
+class PriceBook:
+    """The lowest offers of many items at once.
+
+    One catalog request covers 100 items. The list of offers needs a request for each item, and Roblox allows only ten
+    of those a minute.
+    """
+    lifetime = timedelta(minutes=1)
+
+    def __init__(self, auth: Auth):
+        self.auth = auth
+        self._offers = {}
+        self._lock = asyncio.Lock()
+
+    def remember(self, details):
+        """Keep the offers from catalog details. Items asked for next belong first."""
+        for item in details:
+            if "lowestResalePrice" in item:
+                # A price of 0 means that nobody sells the item.
+                self._offers[int(item["id"])] = item["lowestResalePrice"] or None, datetime.now()
+
+    async def lowest(self, asset_id):
+        """Return (price, time), or None if the catalog does not say."""
+        async with self._lock:
+            if asset_id not in self._offers:
+                return None
+            if datetime.now() - self._offers[asset_id][1] >= self.lifetime:
+                known = list(self._offers)
+                position = known.index(asset_id)
+                # The items after this one are the next to be shown.
+                details = await get_items_details(known[position:position + 100], self.auth)
+                if asset_id not in details:
+                    return None
+                self.remember(details.values())
+            return self._offers[asset_id]
 
 
 async def get_resellable_ids(items, auth: Auth):

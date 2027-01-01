@@ -48,35 +48,61 @@ class FileSync(set):
         super().clear()
 
 
-class CookieFile:
-    """Reads and replaces Cookie in config.json without touching the rest of the file."""
+class ConfigFile:
+    """Reads config.json and changes single settings in it. Everything else in the file stays."""
 
-    def __init__(self, filename):
+    def __init__(self, filename, template=None):
         self.filename = Path(filename)
+        self.template = template
 
-    def read(self):
+    def load(self):
+        """Return the settings, or the template before the first start."""
+        source = self.filename if self.filename.exists() or not self.template else self.template
+        try:
+            config = load_file(source)
+        except ValueError as error:
+            raise ValueError(f"{source.name} has a typo: {error}") from None
+        if not isinstance(config, dict):
+            raise ValueError(f"{source.name} must start with a brace, like config.example.json")
+        return config
+
+    def save(self, changes):
+        """Store values such as {("Auto_Sell", "Keep_Copy"): 1} and return all settings."""
+        config = self.load()
+        for (*groups, name), value in changes.items():
+            target = config
+            for group in groups:
+                target = target.setdefault(group, {})
+            target[name] = value
+        self._write(f"{json.dumps(config, indent=4, ensure_ascii=False)}\n".encode())
+        return config
+
+    def read_cookie(self):
         try:
             return load_file(self.filename).get("Cookie", "").strip()
         except (OSError, ValueError, AttributeError):  # The user may be in the middle of saving the file.
             return ""
 
-    def replace(self, old, new):
+    def replace_cookie(self, old, new):
         """Return False if the file holds a different cookie, for example one the user has just pasted."""
-        if self.read() != old:
+        if self.read_cookie() != old:
             return False
         original = self.filename.read_bytes()
         updated = original.replace(old.encode(), json.dumps(new)[1:-1].encode())
         if json.loads(updated.decode("utf-8-sig")) != {**load_file(self.filename), "Cookie": new}:
             return False
+        self._write(updated)
+        return True
+
+    def _write(self, data):
         output = NamedTemporaryFile(dir=self.filename.parent, delete=False)
         path = Path(output.name)
         try:
             with output:
-                output.write(updated)
+                output.write(data)
             os.replace(path, self.filename)
         finally:
             path.unlink(missing_ok=True)
-        return True
 
 
 def define_status(flag):

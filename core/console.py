@@ -34,6 +34,8 @@ EVENT_MARKS = {"SUCCESS": ("✓", GREEN), "ERROR": ("✗", RED), "WARNING": ("!"
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 # A held key or a double click on one item must not act on the next one.
 SETTLE_SECONDS = 0.3
+# The longest text a field takes. A Roblox cookie has about 1,000 characters.
+TEXT_LIMIT = 8000
 
 
 class ConsoleExit(Exception):
@@ -48,7 +50,7 @@ class Option(NamedTuple):
 
 
 class Mouse(NamedTuple):
-    action: str  # move, click, wheelup or wheeldown
+    action: str  # move, click, paste (right button), wheelup or wheeldown
     x: int
     y: int
 
@@ -136,6 +138,11 @@ if os.name == "nt":
             self._api.GetNumberOfConsoleInputEvents.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
             self._api.ReadConsoleInputW.argtypes = (wintypes.HANDLE, ctypes.POINTER(_Record), wintypes.DWORD,
                                                     ctypes.POINTER(wintypes.DWORD))
+            self._api.GlobalLock.argtypes = self._api.GlobalUnlock.argtypes = (ctypes.c_void_p,)
+            self._api.GlobalLock.restype = ctypes.c_void_p
+            self._windows = ctypes.WinDLL("user32")
+            self._windows.OpenClipboard.argtypes = (wintypes.HWND,)
+            self._windows.GetClipboardData.restype = ctypes.c_void_p
             self._input = self._api.GetStdHandle(-10)
             self._output = self._api.GetStdHandle(-11)
             self._modes = None
@@ -161,16 +168,37 @@ if os.name == "nt":
                 self._api.SetConsoleMode(self._output, self._modes[1])
                 self._modes = None
 
+        def clipboard(self):
+            """Return the copied text. The console reads it only when the user asks to paste."""
+            if not self._windows.OpenClipboard(None):
+                return ""
+            try:
+                handle = self._windows.GetClipboardData(13)  # CF_UNICODETEXT
+                address = handle and self._api.GlobalLock(handle)
+                if not address:
+                    return ""
+                try:
+                    return ctypes.wstring_at(address)
+                finally:
+                    self._api.GlobalUnlock(handle)
+            finally:
+                self._windows.CloseClipboard()
+
         def _translate(self, record):
-            if record.type == 1 and record.event.key.down:
+            if record.type == 1:
                 key = record.event.key
-                name = self.special.get(key.code) or {"\x03": "interrupt", "\0": ""}.get(key.char, key.char)
+                if not key.down:
+                    # Pasted characters that the current keyboard layout lacks arrive when Alt is released.
+                    return [key.char] if key.code == 0x12 and key.char != "\0" else []
+                name = self.special.get(key.code) or {"\x03": "interrupt", "\x16": "paste", "\0": ""}.get(key.char, key.char)
                 return [name] * max(1, key.repeat) if name else []
             if record.type == 2:
                 mouse = record.event.mouse
                 # No flags means a button changed. Flag 2 is the second press of a double click.
                 if mouse.flags in (0, 2) and mouse.buttons & 1:
                     return [Mouse("click", mouse.x, mouse.y)]
+                if mouse.flags == 0 and mouse.buttons & 2:
+                    return [Mouse("paste", mouse.x, mouse.y)]
                 if mouse.flags == 4:
                     return [Mouse("wheeldown" if mouse.buttons & 0x80000000 else "wheelup", mouse.x, mouse.y)]
                 return [Mouse("move", mouse.x, mouse.y)]
@@ -312,6 +340,48 @@ class NumberField:
         return [*lines, []]
 
 
+class TextField:
+    """An input line for text. `check` describes what is wrong with the text. A secret stays hidden on screen."""
+
+    def __init__(self, label, text="", *, secret=False, check=None):
+        self.label = label
+        self.secret = secret
+        self._check = check or (lambda text: "")
+        self._initial = self._text = text
+
+    @property
+    def text(self):
+        return self._text.strip()
+
+    @property
+    def problem(self):
+        return self._check(self.text)
+
+    def select(self):
+        """Nothing to select: typing always adds to the text."""
+
+    def insert(self, text):
+        self._text = (self._text + clean(text.strip()))[:TEXT_LIMIT]
+
+    def handle(self, key):
+        """Edit the text. Return False if the key is not meant for this field."""
+        if len(key) == 1 and key.isprintable():
+            self._text = (self._text + key)[:TEXT_LIMIT]
+        elif key == "backspace":
+            self._text = self._text[:-1]
+        elif key == "esc" and self._text != self._initial:
+            self._text = self._initial
+        else:
+            return False
+        return True
+
+    def lines(self):
+        shown = self._text if len(self._text) <= 60 else f"…{self._text[-59:]}"
+        if self.secret and self._text:
+            shown = f"{'•' * min(20, len(self._text))} {len(self._text)} characters "
+        return [[(f"  {self.label} ", BOLD), ("❯ ", ACCENT), (shown, BOLD), ("█", ACCENT)], []]
+
+
 class EventHandler(logging.Handler):
     def __init__(self, console):
         super().__init__(logging.WARNING)
@@ -334,11 +404,13 @@ class LiveConsole:
     def __init__(self, terminal):
         self.terminal = terminal
         self.events = []
-        self._view = lambda size: []
-        self._body = list
-        # The exit question covers the current menu or spinner, which keeps running underneath.
-        self._overlay = None
+        # Tasks whose questions cover the menu or spinner, the last one on top. What is underneath keeps running.
+        self._prompts = []
+        # What to draw, separately for each of these tasks. None stands for the menu underneath.
+        self._screens = {}
+        self._bodies = {}
         self._exit_prompt = None
+        self._unread = None
         self._exiting = False
         self._owner = None
         self._pointer = None
@@ -356,10 +428,41 @@ class LiveConsole:
     def add_event(self, kind, text, details=""):
         self.events.append((datetime.now(), kind, text, details))
 
+    @property
+    def _slot(self):
+        """The running task if it asks a question above the menu, otherwise None."""
+        task = asyncio.current_task()
+        return task if task in self._prompts else None
+
+    def _topmost(self, table, default):
+        return next((table[slot] for slot in (*reversed(self._prompts), None) if slot in table), default)
+
+    def _view(self, size):
+        return self._topmost(self._screens, (lambda size: [], True))[0](size)
+
     @contextmanager
-    def session(self, view):
-        """Show view(size) above the menu until the block ends."""
-        self._view = view
+    def _replacing(self, table, value):
+        slot = self._slot
+        previous = table.get(slot)
+        table[slot] = value
+        try:
+            yield
+        finally:
+            if previous is None:
+                del table[slot]
+            else:
+                table[slot] = previous
+
+    @contextmanager
+    def screen(self, view, messages=True):
+        """Show view(size) above the menu, and the latest messages below it, until the block ends."""
+        with self._replacing(self._screens, (view, messages)):
+            yield
+
+    @contextmanager
+    def session(self, view=lambda size: []):
+        """Take over the terminal until the block ends."""
+        self._screens[None] = view, True
         handler = EventHandler(self)
         logging.getLogger().addHandler(handler)
         Display.sink = self.add_event
@@ -384,8 +487,8 @@ class LiveConsole:
         finally:
             signal.signal(signal.SIGINT, previous_handler)
             redraw.cancel()
-            if self._exit_prompt:
-                self._exit_prompt.cancel()
+            for prompt in self._prompts:
+                prompt.cancel()
             self.write(f"{MOUSE_OFF}\x1b[?25h\x1b[?1049l")
             self.terminal.stop()
             Display.sink = None
@@ -399,14 +502,28 @@ class LiveConsole:
         """Ask before leaving. A second Ctrl+C leaves without waiting for the answer."""
         if self._exit_prompt is None:
             self._exit_prompt = asyncio.create_task(self._confirm_exit())
+            self._prompts.append(self._exit_prompt)
         else:
-            self._leave()
+            self.leave()
 
-    def _leave(self):
+    async def interject(self, question):
+        """Ask something above whatever is on screen, and return the answer."""
+        prompt = asyncio.create_task(question)
+        # The question about leaving always stays on top.
+        self._prompts.insert(len(self._prompts) - (self._exit_prompt is not None), prompt)
+        try:
+            return await prompt
+        finally:
+            prompt.cancel()
+            if prompt in self._prompts:
+                self._prompts.remove(prompt)
+
+    def leave(self):
+        """Close the program without another question."""
         if not self._exiting:
             self._exiting = True
             self._owner.cancel()
-            if self._exit_prompt is not asyncio.current_task():
+            if self._exit_prompt not in (None, asyncio.current_task()):
                 self._exit_prompt.cancel()
 
     async def _confirm_exit(self):
@@ -416,9 +533,10 @@ class LiveConsole:
                 Option("exit", "Yes, exit", "the copy being listed now finishes, queued items stay unlisted"),
             ], keys={"esc": "stay"}, help_text="↑↓ move · Enter select · Esc stay · Ctrl+C again exits now")
         finally:
+            self._prompts.remove(self._exit_prompt)
             self._exit_prompt = None
         if answer == "exit":
-            self._leave()
+            self.leave()
 
     async def _redraw(self):
         while True:
@@ -453,10 +571,11 @@ class LiveConsole:
         size = self.size()
         width, height = size.columns - 1, size.lines
         # When space runs out, keep the menu and the latest message, and drop the top of the item card.
-        reserved = 2 if self.events else 0
-        lines = [*self._view(size), [], *(self._overlay or self._body)()][-max(1, height - reserved):]
+        view, messages = self._topmost(self._screens, (lambda size: [], True))
+        messages = messages and bool(self.events)
+        lines = [*view(size), [], *self._topmost(self._bodies, list)()][-max(1, height - (2 if messages else 0)):]
         free = height - len(lines) - 1
-        if self.events and free > 0:
+        if messages and free > 0:
             heading = [[("  Recent activity", DIM)]] if free > 3 else []
             lines += [[], *heading, *self._event_lines(width, free - len(heading))]
         self._buttons = self._find_buttons(lines)
@@ -482,7 +601,7 @@ class LiveConsole:
 
     def _read_input(self):
         """Return a key name or a Click, or None when nothing useful has arrived."""
-        event = self.terminal.read()
+        event, self._unread = self._unread or self.terminal.read(), None
         if event == "interrupt":
             self.interrupt()
             return None
@@ -501,8 +620,8 @@ class LiveConsole:
     async def _next_input(self, until):
         while until is None or not until.is_set():
             for _ in range(50):  # Mouse movement arrives in bursts.
-                # While the exit question is open, only it may take input.
-                if self._exit_prompt not in (None, asyncio.current_task()):
+                # Only the question on top may take input.
+                if self._prompts and self._prompts[-1] is not asyncio.current_task():
                     break
                 if event := self._read_input():
                     return event
@@ -514,16 +633,18 @@ class LiveConsole:
             if isinstance(event, Mouse):
                 self._pointer = event.x, event.y
 
+    def _take_typed(self, field):
+        """Give the rest of a pasted text to the field at once, without drawing after each character."""
+        while (event := self.terminal.read()) is not None:
+            if not isinstance(event, str) or not field.handle(event):
+                self._unread = event
+                return
+
     @contextmanager
     def _showing(self, body):
-        slot = "_overlay" if asyncio.current_task() is self._exit_prompt else "_body"
-        previous = getattr(self, slot)
-        setattr(self, slot, body)
-        try:
+        with self._replacing(self._bodies, body):
             self.draw()
             yield
-        finally:
-            setattr(self, slot, previous)
 
     async def _watch_for_stop(self, stop):
         while await self._next_input(stop) not in ("esc", Click("key", "esc"), None):
@@ -551,15 +672,16 @@ class LiveConsole:
             if watcher:
                 watcher.cancel()
 
-    async def choose(self, title, options, *, field=None, keys=None, until=None, help_text=None):
-        """Return the chosen value, or None if the `until` event is set first.
+    async def choose(self, title, options, *, field=None, keys=None, until=None, help_text=None, start=None):
+        """Return the chosen value, or None if the `until` event is set first. `start` is the value selected at first.
 
         `title`, `options` and `field` may be functions, so that the menu follows changes while it is open. Typed
         numbers go to `field`. `keys` maps more keys, such as "left" or "p", to values. A value that is a function is called, and
         the menu stays open.
         """
         keys = keys or {}
-        selected, shown, number = 0, [], None
+        shown, number = options() if callable(options) else options, None
+        selected = next((index for index, option in enumerate(shown) if option.value == start), 0)
         settled_at = monotonic() + SETTLE_SECONDS
 
         def body():
@@ -583,6 +705,8 @@ class LiveConsole:
                     heading += [(label, BUTTON, Click("key", key)), (" ", "")]
             heading.append((title() if callable(title) else title, BOLD))
             lines = [heading, [], *(number.lines() if number else ())]
+            if text_input and self._can_paste:
+                lines[-1:] = [[], [("  ", ""), (" Paste (Ctrl+V) ", BUTTON, Click("key", "paste"))], []]
             for index, option in enumerate(shown[first:first + room], first):
                 active = index == selected
                 style = DIM if not option.enabled else ACCENT + BOLD if active else ""
@@ -590,11 +714,14 @@ class LiveConsole:
                 lines.append([("  ", ""), ("❯ " if active else "  ", ACCENT, *button), (option.label, style, *button),
                               (f"  {option.hint} " if option.hint else " ", DIM, *button)])
             hints = help_text or " · ".join((
-                "↑↓ Enter or mouse", *(("type a number", "+ − adjust", "Tab suggestions") if number else ()),
+                "↑↓ Enter or mouse",
+                *(("type or paste", "Esc clear") if text_input
+                  else ("type a number", "+ − adjust", "Tab suggestions") if number else ()),
                 *(("←→ browse",) if "left" in keys or "right" in keys else ()), "Ctrl+C exit"))
             hidden = len(shown) - room
             return [*lines, [(f"    {hidden} more", DIM)] if hidden > 0 else [], [(f"  {hints}", DIM)]]
 
+        text_input = isinstance(field, TextField)
         self._discard_input()
         with self._showing(body):
             if number:
@@ -602,7 +729,10 @@ class LiveConsole:
             while event := await self._next_input(until):
                 if isinstance(event, Click) and event.kind == "key":
                     event = event.value
-                if isinstance(event, Click) and event.kind == "number":
+                if event == "paste":
+                    if text_input and self._can_paste:
+                        number.insert(self.terminal.clipboard())
+                elif isinstance(event, Click) and event.kind == "number":
                     number.set(event.value)
                     selected = 0
                 elif event == "enter" or isinstance(event, Click):
@@ -622,6 +752,8 @@ class LiveConsole:
                 elif number and number.handle(event):
                     # Enter after typing a number must use that number, not another selected action.
                     selected = 0
+                    if text_input:
+                        self._take_typed(number)
                 elif event.lower() in keys:
                     if not callable(keys[event.lower()]):
                         return keys[event.lower()]
@@ -629,12 +761,57 @@ class LiveConsole:
                 self.draw()
         return None
 
+    @property
+    def _can_paste(self):
+        return hasattr(self.terminal, "clipboard")
+
+    async def _ask(self, title, field, cancel, until=None):
+        def options():
+            return [Option("confirm", "Continue", field.problem, not field.problem), Option("cancel", cancel)]
+        # Esc also clears the field, so pressing it once too often must not close the program.
+        keys = {} if cancel == "Exit" else {"esc": "cancel"}
+        return await self.choose(title, options, field=field, keys=keys, until=until) == "confirm"
+
     async def ask_number(self, title, field):
         """Return the number from `field`, or None when cancelled."""
-        def options():
-            return [Option("confirm", "Continue", field.problem, not field.problem), Option("cancel", "Cancel")]
-        answer = await self.choose(title, options, field=field, keys={"esc": "cancel"})
-        return field.number if answer == "confirm" else None
+        return field.number if await self._ask(title, field, "Cancel") else None
+
+    async def ask_text(self, title, field, *, cancel="Cancel", until=None):
+        """Return the text from `field`, or None when cancelled or when the `until` event is set."""
+        return field.text if await self._ask(title, field, cancel, until) else None
+
+    async def read(self, title, lines, *, keys=None, tabs=(), tab=None):
+        """Show lines(width) the user can scroll through, and return the value of the key that closes them.
+
+        `tabs` are (key, label) pairs drawn as buttons, and `tab` is the key of the open one. Esc and Enter return None.
+        """
+        top, room = 0, 1
+
+        def body():
+            nonlocal top, room
+            size = self.size()
+            rows = lines(size.columns - 5)
+            room = max(3, size.lines - len(self._view(size)) - 9)
+            top = max(0, min(top, len(rows) - room))
+            buttons = [part for key, label in (*tabs, ("esc", "Back (Esc)"))
+                       for part in ((f" {label} ", BUTTON + (ACCENT + BOLD if key == tab else ""), Click("key", key)),
+                                    (" ", ""))]
+            place = f"{top + 1}–{min(top + room, len(rows))} of {len(rows)}" if len(rows) > room else ""
+            return [[("  ", ""), *buttons], [], [("  ", ""), (title, BOLD)], [],
+                    *([("  ", ""), *row] for row in rows[top:top + room]), [],
+                    [(f"  {place}{' · ' if place else ''}↑↓ PgUp PgDn or wheel scroll · Ctrl+C exit", DIM)]]
+
+        steps = {"up": -1, "down": 1, "wheelup": -3, "wheeldown": 3}
+        self._discard_input()
+        with self._showing(body):
+            while event := await self._next_input(None):
+                name = event.value if isinstance(event, Click) else event
+                if name in ("esc", "enter"):
+                    return None
+                if keys and str(name).lower() in keys:
+                    return keys[name.lower()]
+                top += steps.get(name, {"pageup": -room, "pagedown": room}.get(name, 0))
+                self.draw()
 
 
 class PlainConsole:
@@ -646,9 +823,17 @@ class PlainConsole:
         self._view = lambda size: []
 
     @contextmanager
-    def session(self, view):
-        self._view = view
-        yield self
+    def session(self, view=lambda size: []):
+        with self.screen(view):
+            yield self
+
+    @contextmanager
+    def screen(self, view, messages=True):
+        previous, self._view = self._view, view
+        try:
+            yield
+        finally:
+            self._view = previous
 
     @contextmanager
     def busy(self, label, stop=None):
@@ -671,7 +856,7 @@ class PlainConsole:
         for line in lines:
             print("".join(clean(text) for text, *_ in line))
 
-    async def choose(self, title, options, *, field=None, keys=None, until=None, help_text=None):
+    async def choose(self, title, options, *, field=None, keys=None, until=None, help_text=None, start=None):
         browse = {symbol: keys[key] for symbol, key in (("<", "left"), (">", "right")) if keys and key in keys}
         self._print(self._view(None))
         while True:
@@ -705,6 +890,22 @@ class PlainConsole:
                 return int(answer)
             Display.error(f"Enter a number from {field.minimum:,} to {field.maximum:,}")
         return None
+
+    async def ask_text(self, title, field, *, cancel="Cancel", until=None):
+        self._print([*self._view(None), [(f"  {title}", "")]])
+        while (answer := await self._read(f"{field.label} (type - to {cancel.lower()}): ", until)) not in (None, "-"):
+            field.insert(answer)
+            if not field.problem:
+                return field.text
+            Display.error(field.problem)
+            field.handle("esc")
+        return None
+
+    async def read(self, title, lines, *, keys=None, tabs=(), tab=None):
+        """Print the lines, then ask for one of the tabs."""
+        self._print([[(f"  {title}", "")], [], *lines(100)])
+        answer = await self.choose("Show", [*(Option(key, label) for key, label in tabs), Option("esc", "Back")])
+        return (keys or {}).get(answer)
 
 
 def create_console():

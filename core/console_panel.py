@@ -2,10 +2,12 @@
 import asyncio
 from functools import partial
 
+from .activity import ActivityScreen
 from .chart import PERIODS, text_chart
 from .clients import RobloxError
 from .console import ACCENT, BOLD, BUTTON, DIM, GREEN, RED, YELLOW, Click, NumberField, Option, pad
 from .constants import TITLE, VERSION
+from .settings import SettingsScreen
 from .utils import define_status
 from .visuals import Display
 
@@ -16,6 +18,7 @@ CARD_WIDTH = 48
 CHART_MIN_WIDTH, CHART_MAX_WIDTH, CHART_HEIGHT = 36, 74, 9
 # Typing a price takes one key too few easily, so ask before selling far below the lowest offer.
 LOW_PRICE_RATIO = 0.7
+SCREEN_KEYS = {"a": "activity", "s": "settings"}
 
 
 def _beside(left, right, width):
@@ -33,6 +36,7 @@ class ConsolePanel:
         self._field = None
         self._field_item = None
         self._planning = False
+        self._screens = {"activity": ActivityScreen(seller), "settings": SettingsScreen(seller)}
 
     @property
     def console(self):
@@ -122,14 +126,18 @@ class ConsolePanel:
     def view(self, size):
         """Lines shown above the menu, as (text, style) parts. `size` is None in a plain console."""
         seller = self.seller
-        codes = "authenticator" if seller.authenticator else "email" if seller.mailbox else "off"
         percent = "%" if seller.under_cut_type == "percent" else " Robux"
-        lines = [[], [("  AutoSeller", ACCENT + BOLD), (f" v{VERSION}", DIM)],
-                 [(f"  Discord {seller.discord_state} · Auto 2FA {codes} · "
+        buttons = [("   ", ""), (" Activity (A) ", BUTTON, Click("key", "a")), (" ", ""),
+                   (" Settings (S) ", BUTTON, Click("key", "s"))] if seller.items and size else []
+        account = f"{seller.auth.user_name} · " if seller.auth.user_name else ""
+        lines = [[], [("  AutoSeller", ACCENT + BOLD), (f" v{VERSION}", DIM), *buttons],
+                 [(f"  {account}Discord {seller.discord_state} · "
                    f"Save progress {define_status(seller.save_progress)} · "
                    f"Undercut {seller.under_cut_amount}{percent}", DIM)]]
         if seller.cookie_expired:
             lines += [[], [("  ! Roblox cookie expired. Paste a new one into Cookie in config.json and save it", YELLOW)]]
+        if (wait := seller.auth.quota_wait) >= 1:
+            lines += [[(f"  Roblox allows no more requests for now. Going on by itself in {wait:.0f} s", YELLOW)]]
         if not seller.items:
             return [[], *([(f"  {row}", ACCENT)] for row in TITLE.splitlines()), *lines]
         queue = [(f" · {seller.pending_listings} in the queue", ACCENT)] if seller.pending_listings else []
@@ -163,9 +171,9 @@ class ConsolePanel:
         unlist = [Option("unlist", "Take off sale", f"{on_sale} on sale, all of them")] if on_sale else []
         refresh = Option("refresh", "Refresh prices")
         if listing and listing.completed and listing.count:
-            return [*unlist, refresh, *later]
+            return [*unlist, refresh, *self._screen_options, *later]
         if item.id in seller.blacklist:
-            return [Option("unblacklist", "Remove from the blacklist"), *unlist, *later]
+            return [Option("unblacklist", "Remove from the blacklist"), *unlist, *self._screen_options, *later]
         field = self.field
         copies = len(item.eligible_copies(seller.keep_copy, seller.keep_serials))
         ready = not field.problem
@@ -180,7 +188,12 @@ class ConsolePanel:
         ]
         if item is seller.current and not seller.done:
             options.append(Option("several", "Sell several items", "check the list before it starts"))
-        return [*options, *unlist, refresh, *later]
+        return [*options, *unlist, refresh, *self._screen_options, *later]
+
+    @property
+    def _screen_options(self):
+        """Ways to the other screens. The live console has buttons and keys for them above the item."""
+        return [] if self.console.live else [Option("activity", "Activity"), Option("settings", "Settings")]
 
     def _end_menu(self):
         seller = self.seller
@@ -191,7 +204,7 @@ class ConsolePanel:
             options.append(Option("retry", "Try failed listings again", f"{len(failed)} items"))
         if seller.queued_count:
             options.append(Option("stop", "Stop the queue", f"{seller.queued_count} items stay unlisted"))
-        return options
+        return [*options, *self._screen_options]
 
     async def _report(self, item, listing):
         if self.seller.control_panel:
@@ -307,7 +320,7 @@ class ConsolePanel:
     async def _open_page(self):
         """Show the open page and return the user's choice, or None if the page has changed."""
         seller, changed = self.seller, self.seller.item_changed
-        browse = {"left": "left"} if self.page > 0 else {}
+        browse = {**SCREEN_KEYS, **({"left": "left"} if self.page > 0 else {})}
         if self.page < seller.last_page:
             browse["right"] = "right"
         if self.item:
@@ -331,11 +344,60 @@ class ConsolePanel:
         locked = listing and (listing.pending or (listing.completed and listing.count))
         return None if locked or self.item.id in self.seller.blacklist else self.field
 
+    async def _open_screen(self, name):
+        """Show another screen. Return True when AutoSeller should start again and the user agrees to stop here."""
+        await self._screens[name].open()
+        self._field = None
+        if self.seller.restart_requested and not await self._confirm_exit():
+            self.seller.restart_requested = False
+        return self.seller.restart_requested
+
+    async def open_settings(self):
+        await self._screens["settings"].open()
+
+    async def run_auto(self, work):
+        """Let the user look around while `work` sells everything. Return False if the user stops it."""
+        selling, finished = asyncio.create_task(work), asyncio.Event()
+        selling.add_done_callback(lambda _: finished.set())
+        try:
+            while choice := await self.console.choose("Selling by itself", [
+                Option("activity", "Activity"), Option("settings", "Settings"),
+                Option("quit", "Stop and exit", "the current copy finishes"),
+            ], keys={**SCREEN_KEYS, "p": self._next_period}, until=finished):
+                if choice == "quit" or await self._open_screen(choice):
+                    return False
+            await selling
+            return True
+        finally:
+            selling.cancel()
+            await asyncio.gather(selling, return_exceptions=True)
+
+    async def nothing_to_sell(self):
+        """Offer ways on when no item passes the filters."""
+        seller = self.seller
+        while True:
+            hidden = len(seller.seen) if seller.save_progress else 0
+            choice = await self.console.choose("There is nothing to sell now", [
+                *([Option("reset", "Show processed items again", f"{hidden} hidden")] if hidden else []),
+                Option("reload", "Check again"), Option("activity", "Activity"), Option("settings", "Settings"),
+                Option("quit", "Exit")], keys=SCREEN_KEYS)
+            if choice in self._screens:
+                await self._screens[choice].open()
+            elif choice == "reset":
+                seller.seen.clear()
+            seller.restart_requested |= choice in ("reset", "reload")
+            if choice == "quit" or seller.restart_requested:
+                return
+
     async def run(self):
         """Offer items one by one. Return False if the user exits early."""
         while True:
             item = self.item
             choice = await self._open_page()
+            if choice in self._screens:
+                if await self._open_screen(choice):
+                    return False
+                continue
             if item is not self.item:  # Discord has moved on, so the choice was made for another item.
                 continue
             try:

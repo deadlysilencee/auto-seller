@@ -10,9 +10,11 @@ from urllib.parse import urlsplit
 from aiohttp import web
 
 from core.clients import AccountError, Auth, RobloxError
-from core.utils import CookieFile
+from core.console import Option
+from core.utils import ConfigFile
 from discord_bot.visuals.view import ControlPanel
 from main import AutoSeller
+from tests.test_console import FakeConsole
 
 WARNING = "_|WARNING:-DO-NOT-SHARE-THIS.--Sharing-this-will-allow-someone-to-log-in-as-you.|_"
 OLD, NEW, OTHER = (f"{WARNING}CAEaAhAB.{tail}" for tail in ("OLD+/0=", "NEW+/1==", "OTHER"))
@@ -23,6 +25,9 @@ class CookieCase(unittest.IsolatedAsyncioTestCase):
     """Talks to a local server that renews and revokes cookies the way Roblox does."""
 
     async def asyncSetUp(self):
+        settle = patch("core.console.SETTLE_SECONDS", 0)
+        settle.start()
+        self.addCleanup(settle.stop)
         self.accounts = {OLD: 42}
         self.renewals = {}
         self.seen = []
@@ -47,6 +52,11 @@ class CookieCase(unittest.IsolatedAsyncioTestCase):
         cookie = request.headers.get("Cookie", "").partition(".ROBLOSECURITY=")[2].partition(";")[0]
         self.seen.append((request.path, cookie))
         account = self.accounts.get(cookie)
+        if request.path.endswith("/logoutfromallsessionsandreauthenticate") and account:
+            # The old cookie dies before the answer with the new one arrives.
+            self.accounts = {NEW: account}
+            await asyncio.sleep(0.1)
+            self.renewals[cookie] = NEW
         if account is None or request.path == self.forbidden_path:
             response = web.json_response({"errors": [{"message": "Unauthorized"}]}, status=401)
             response.headers["Set-Cookie"] = ".ROBLOSECURITY=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/"
@@ -64,8 +74,8 @@ class CookieCase(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(auth.close_session)
         return auth
 
-    def make_seller(self):
-        seller = AutoSeller({"Cookie": OLD}, set(), set(), cookie_file=CookieFile(self.path))
+    def make_seller(self, console=None):
+        seller = AutoSeller({"Cookie": OLD}, set(), set(), console, config_file=ConfigFile(self.path))
         seller.cookie_check_interval = 0.01
         self.connect(seller.auth)
         return seller
@@ -99,7 +109,60 @@ class RenewalTests(CookieCase):
         self.assertEqual(auth.cookie, NEW)
 
 
+    async def test_fresh_cookie_on_request_does_not_disturb_other_requests(self):
+        seller = self.make_seller()
+        await seller.auth.fetch_user_info()
+        seller.auth.find_cookie = AsyncMock()
+        renewal = asyncio.create_task(seller.auth.renew_cookie())
+        await asyncio.sleep(0.05)
+        self.assertEqual(await asyncio.wait_for(seller.auth.request("GET", f"{ITEM_URL}/a"), 2), {"id": 42})
+        await renewal
+        seller.auth.find_cookie.assert_not_awaited()
+        self.assertEqual(seller.auth.cookie, NEW)
+        self.assertEqual(seller.config_file.read_cookie(), NEW)
+
+    async def test_expired_cookie_cannot_be_renewed(self):
+        seller = self.make_seller()
+        self.accounts = {}
+        with self.assertRaisesRegex(AccountError, "rejected"):
+            await asyncio.wait_for(seller.auth.renew_cookie(), 2)
+        self.assertEqual(seller.config_file.read_cookie(), OLD)
+
+
 class ExpiryTests(CookieCase):
+    async def test_console_asks_for_a_new_cookie_above_the_menu(self):
+        for by_file in (False, True):
+            with self.subTest(by_file=by_file):
+                self.accounts = {OLD: 42}
+                self.path.write_bytes(self.original)
+                console = FakeConsole()
+                console.terminal.clipboard = lambda: OTHER
+                seller = self.make_seller(console)
+                with console.screen(lambda size: [[("item card", "")]]):
+                    menu = asyncio.create_task(console.choose("Menu", [Option("sell", "Sell")]))
+                    await seller.auth.fetch_user_info()
+                    self.accounts = {NEW: 42, OTHER: 7}
+                    request = asyncio.create_task(seller.auth.request("GET", f"{ITEM_URL}/a"))
+                    await asyncio.sleep(0.1)
+                    self.assertIn("cookie has expired", "".join(console._last_lines))
+                    if by_file:
+                        self.path.write_text(json.dumps({"Cookie": NEW}), encoding="utf-8")
+                    else:
+                        console.terminal.events += ["paste", "enter"]
+                        await asyncio.sleep(0.3)
+                        self.assertFalse(request.done())  # It was a cookie of another account.
+                        console.terminal.clipboard = lambda: NEW
+                        console.terminal.events += ["paste", "enter"]
+                    self.assertEqual(await asyncio.wait_for(request, 2), {"id": 42})
+                    console.draw()
+                    self.assertIn("item card", "".join(console._last_lines))
+                    self.assertFalse(menu.done())
+                    console.terminal.events += ["enter"]
+                    self.assertEqual(await asyncio.wait_for(menu, 2), "sell")
+                self.assertEqual(seller.config_file.read_cookie(), NEW)
+                self.assertEqual(console._prompts, [])
+                self.assertNotIn(NEW, "".join(console.output))
+
     async def test_waits_for_a_working_cookie_of_the_same_account_and_repeats_the_request(self):
         seller = self.make_seller()
         await seller.auth.fetch_user_info()
@@ -137,7 +200,7 @@ class ExpiryTests(CookieCase):
     async def test_network_trouble_does_not_reject_the_new_cookie(self):
         auth = self.connect(Auth(OLD))
         auth.find_cookie = AsyncMock(return_value=NEW)
-        auth._cookie_owner = AsyncMock(side_effect=[None, RobloxError("timeout"), 42])
+        auth.cookie_owner = AsyncMock(side_effect=[None, RobloxError("timeout"), {"id": 42}])
         with patch("core.clients.asyncio.sleep", new=AsyncMock()):
             self.assertTrue(await auth._replace_cookie(OLD))
         self.assertEqual(auth.find_cookie.await_args.args[0], {OLD})

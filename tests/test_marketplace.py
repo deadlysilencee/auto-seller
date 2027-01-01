@@ -15,6 +15,9 @@ from discord_bot import start as start_discord
 from discord_bot.visuals.view import ControlPanel
 from main import AutoSeller
 
+# The shared secret from the RFC 6238 test vectors.
+SECRET = "GEZD GNBV GY3T QOJQ GEZD GNBV GY3T QOJQ"
+
 
 def copy_row(instance, serial=None, held=False, price=None):
     return {"collectibleItemId": "item-a", "collectibleInstanceId": instance,
@@ -36,7 +39,9 @@ class MarketplaceFixture:
     async def request(self, method, url, params=None, json=None):
         params = params or {}
         if url.endswith("/authenticated"):
-            return {"id": 42}
+            return {"id": 42, "name": "seller"}
+        if url.endswith("/users/42/configuration"):
+            return {"methods": [{"mediaType": "Authenticator", "enabled": True}]}
         if url.endswith("/users/42/inventory"):
             self.inventory_params.append(params)
             if params.get("cursor") == "more&items":
@@ -79,7 +84,7 @@ class MarketplaceFixture:
 
 class SellingTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        config = {"Cookie": "test", "Discord_Bot": {}, "Webhook": {"OnBuy": {}, "OnSale": {}},
+        config = {"Cookie": "test", "Authenticator_2FA": {"Secret": SECRET}, "Discord_Bot": {}, "Webhook": {"OnBuy": {}, "OnSale": {}},
                   "Auto_Sell": {"Ask_Before_Sell": False, "Keep_Copy": 1, "Under_Cut": {"Type": "robux", "Value": 5}}}
         self.seller = AutoSeller(config, set(), set())
         self.api = MarketplaceFixture()

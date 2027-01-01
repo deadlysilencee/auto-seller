@@ -1,7 +1,6 @@
 import asyncio
 import logging
 import os
-import shutil
 import struct
 import zlib
 from collections import deque
@@ -21,11 +20,13 @@ try:
     from core.console import ConsoleExit, Option, PlainConsole, create_console
     from core.console_panel import PICTURE_HEIGHT, PICTURE_WIDTH, ConsolePanel
     from core.constants import PRESENCE_BOT_ID, URL_REPOSITORY
-    from core.detection import get_assets_thumbnails, get_items_details, get_resellable_ids, get_user_inventory
+    from core.detection import (PriceBook, get_assets_thumbnails, get_items_details, get_resellable_ids,
+                                get_user_inventory)
     from core.instances import Item
     from core.main_tools import BuyChecker, ConfigLoader
     from core.picture import render
-    from core.utils import CookieFile, FileSync, load_file, send_webhook
+    from core.setup import Setup
+    from core.utils import ConfigFile, FileSync, send_webhook
     from core.visuals import Display
     from discord_bot import start as discord_bot_start
 except ModuleNotFoundError as error:
@@ -34,6 +35,9 @@ except ModuleNotFoundError as error:
 ROOT = Path(__file__).resolve().parent
 # Prices of an item that was loaded in advance are checked again after this time.
 QUOTE_LIFETIME = timedelta(minutes=1)
+# Settings that only a new start can apply. All others change while AutoSeller runs.
+RESTART_SETTINGS = ("auto_sell", "sort_items_by", "creators_blacklist", "discord_bot", "bot_token", "bot_prefix",
+                    "buy_webhook", "presence_enabled")
 logger = logging.getLogger(__name__)
 
 
@@ -71,16 +75,19 @@ class AutoSeller(ConfigLoader):
     cookie_check_interval = 2
     batch_limit = 50
 
-    def __init__(self, config, blacklist, seen, console=None, cookie_file=None):
+    def __init__(self, config, blacklist, seen, console=None, config_file=None):
         super().__init__(config)
+        # What config.json holds now. Some of it may apply only after a restart.
+        self.saved_settings = ConfigLoader(config)
+        self.restart_requested = False
         self.console = console or PlainConsole()
         self.discord_state = "connecting" if self.discord_bot else "off"
         self.auth = Auth((os.environ.get("ROBLOX_COOKIE") or config.get("Cookie", "")).strip(),
-                         self.mailbox, self.authenticator)
-        self.cookie_file = cookie_file
+                         self.authenticator)
+        self.config_file = config_file
         self.cookie_expired = False
         self._closing = False
-        if cookie_file:
+        if config_file:
             self.auth.save_cookie = self._save_cookie
             self.auth.find_cookie = self._wait_for_cookie
         self.blacklist = blacklist
@@ -100,6 +107,8 @@ class AutoSeller(ConfigLoader):
         self.total_sold = 0
         self.loaded_time = None
         self.control_panel = None
+        self.setup = Setup(self)
+        self.price_book = PriceBook(self.auth)
         self.console_panel = ConsolePanel(self)
         self.rich_presence = None
         self.action_lock = asyncio.Lock()
@@ -134,6 +143,28 @@ class AutoSeller(ConfigLoader):
     def pending_listings(self):
         return sum(listing.pending for listing in self.listings.values())
 
+    @property
+    def needs_restart(self):
+        return any(getattr(self, name) != getattr(self.saved_settings, name) for name in RESTART_SETTINGS)
+
+    def save_settings(self, changes):
+        """Store settings in config.json, and apply those that can change while AutoSeller runs."""
+        undercut = self.under_cut_amount, self.under_cut_type
+        self.saved_settings = ConfigLoader(self.config_file.save(changes))
+        if self.authenticator and self.saved_settings.authenticator \
+                and self.authenticator.key == self.saved_settings.authenticator.key:
+            # Keep the one in use, because it knows which codes are spent.
+            self.saved_settings.authenticator = self.authenticator
+        for name, value in vars(self.saved_settings).items():
+            if self.loaded_time is None or name not in RESTART_SETTINGS:
+                setattr(self, name, value)
+        self.auth.authenticator = self.authenticator
+        if undercut != (self.under_cut_amount, self.under_cut_type):
+            for item in self.items:
+                # A price the user typed stays.
+                if item.id not in self.listings and item.price_to_sell == item.suggest_price(*undercut):
+                    item.price_to_sell = item.suggest_price(self.under_cut_amount, self.under_cut_type)
+
     def price_suggestions(self, item):
         return item.price_suggestions(self.under_cut_amount, self.under_cut_type)
 
@@ -153,9 +184,12 @@ class AutoSeller(ConfigLoader):
         images = await get_assets_thumbnails(sorted(allowed), self.auth)
         candidates = [Item(item, self.auth, images.get(int(item["id"]))) for item in limiteds
                       if int(item["id"]) in allowed]
+        for item in candidates:
+            item.price_book = self.price_book
         key = {"name": "name", "creator": "creator_name", "price": "price"}[self.sort_items_by]
         self._pending_items = deque(sorted(candidates, key=lambda item: (
             getattr(item, key) is None, getattr(item, key), item.id)))
+        self.price_book.remember(details[item.id] for item in self._pending_items)
         Display.info(f"Found {self.pending_item_count} resale candidates. Checking the first eligible item.")
         await self._load_next_eligible_item()
         self.loaded_time = datetime.now(timezone.utc)
@@ -191,26 +225,31 @@ class AutoSeller(ConfigLoader):
 
     def _save_cookie(self, old, new):
         try:
-            saved = self.cookie_file.replace(old, new)
+            saved = self.config_file.read_cookie() == new or self.config_file.replace_cookie(old, new)
         except OSError as error:
-            Display.error(f"Roblox renewed the cookie, but config.json could not be updated ({type(error).__name__})")
+            Display.error(f"There is a new cookie, but config.json could not be updated ({type(error).__name__})")
             return
         if saved:
-            Display.success("Roblox renewed the cookie. Saved it to config.json")
+            Display.success("Saved the new Roblox cookie to config.json")
         else:
-            Display.error("Roblox renewed the cookie for this run only, because config.json holds a different one")
+            Display.error("The new Roblox cookie is for this run only, because config.json holds a different one")
+
+    async def watch_cookie_file(self, rejected):
+        """Return a cookie the user saves in config.json while AutoSeller is running, or None when it closes."""
+        while not self._closing:
+            cookie = self.config_file.read_cookie()
+            if cookie and cookie not in rejected:
+                return cookie
+            await asyncio.sleep(self.cookie_check_interval)
 
     async def _wait_for_cookie(self, rejected):
-        """Return a cookie the user saves in config.json while AutoSeller is running, or None when it closes."""
-        Display.error("The Roblox cookie has expired. Paste a new one into Cookie in config.json and save the file. "
-                      "AutoSeller will continue by itself")
         self._set_cookie_expired(True)
         try:
-            while not self._closing:
-                cookie = self.cookie_file.read()
-                if cookie and cookie not in rejected:
-                    return cookie
-                await asyncio.sleep(self.cookie_check_interval)
+            if self.console.live:
+                return await self.console.interject(self.setup.ask_new_cookie(rejected))
+            Display.error("The Roblox cookie has expired. Paste a new one into Cookie in config.json and save the "
+                          "file. AutoSeller will continue by itself")
+            return await self.watch_cookie_file(rejected)
         finally:
             self._set_cookie_expired(False)
 
@@ -249,26 +288,30 @@ class AutoSeller(ConfigLoader):
             logger.exception("%s stopped unexpectedly", name)
 
     async def _run_discord_bot(self):
+        self.discord_state = "connecting"
         try:
             await discord_bot_start(self)
         finally:
             self.discord_state = "off"
 
     async def start(self):
-        with self.console.session(self.console_panel.view):
+        """Run until the user is done. Return True if AutoSeller should start again with the saved settings."""
+        with self.console.screen(self.console_panel.view):
             await self._run()
+        return self.restart_requested
 
     async def _run(self):
         try:
-            if not self.auth.cookie:
-                raise ValueError("Set ROBLOX_COOKIE or Cookie in config.json before starting AutoSeller")
-            with self.console.busy("Checking settings"):
-                await self.validate_config()
+            await self.setup.run()
+            await self._check_settings()
+            if self.restart_requested:
+                return
             with self.console.busy("Loading your inventory"):
-                await self.auth.fetch_user_info()
                 await self._load_items()
             if not self.items:
                 Display.info("No eligible copies after inventory, progress and resale filters")
+                if self.console.live:
+                    return await self.console_panel.nothing_to_sell()
                 if self.save_progress and self.seen:
                     await self._ask_reset()
                 return
@@ -305,6 +348,25 @@ class AutoSeller(ConfigLoader):
                     await asyncio.gather(*navigation, *self._listing_tasks, return_exceptions=True)
             finally:
                 await self.auth.close_session()
+
+    async def _check_settings(self):
+        """Let the user repair settings that do not work, such as a deleted webhook."""
+        while True:
+            try:
+                with self.console.busy("Checking settings"):
+                    return await self.validate_config()
+            except ValueError as error:
+                if not self.console.live:
+                    raise
+                problem = str(error)
+            answer = await self.console.choose(f"A setting does not work: {problem}", [
+                Option("settings", "Open the settings"), Option("retry", "Check again"), Option("quit", "Exit")])
+            if answer == "quit":
+                raise ConsoleExit
+            if answer == "settings":
+                await self.console_panel.open_settings()
+                if self.restart_requested:
+                    return
 
     def prefetch_next_item(self):
         if self._prefetch_task is None and self._pending_items and not self.done \
@@ -566,9 +628,10 @@ class AutoSeller(ConfigLoader):
 
     async def start_selling(self):
         finished = True
-        if self.auto_sell:
-            with self.console.busy("Selling automatically. Press Ctrl+C to stop"):
-                await self._auto_selling()
+        if self.auto_sell and self.console.live:
+            finished = await self.console_panel.run_auto(self._auto_selling())
+        elif self.auto_sell:
+            await self._auto_selling()
         else:
             self.prefetch_next_item()
             finished = await self.console_panel.run()
@@ -617,7 +680,7 @@ class AutoSeller(ConfigLoader):
             if listing and listing.pending:
                 raise ValueError("Prices cannot change while the item is being listed")
             await item.fetch_collectibles()
-            await item.prepare(self.under_cut_amount, self.under_cut_type)
+            await item.prepare(self.under_cut_amount, self.under_cut_type, exact=True)
         Display.info(f"{item.name}: prices updated, yours is {item.display_value(item.price_to_sell)}")
 
     async def send_sale_webhook(self, item, count):
@@ -630,13 +693,13 @@ class AutoSeller(ConfigLoader):
 
 
 async def main():
-    if not (ROOT / "config.json").exists():
-        shutil.copyfile(ROOT / "config.example.json", ROOT / "config.json")
-        raise ValueError("Created config.json. Put your Roblox cookie into Cookie and start AutoSeller again")
-    config = load_file(ROOT / "config.json")
-    seller = AutoSeller(config, FileSync(ROOT / "blacklist/blacklist.json"), FileSync(ROOT / "blacklist/seen.json"),
-                        create_console(), CookieFile(ROOT / "config.json"))
-    await seller.start()
+    config_file = ConfigFile(ROOT / "config.json", ROOT / "config.example.json")
+    config_file.load()  # Report a typo in the file before the screen opens.
+    console = create_console()
+    with console.session():
+        while await AutoSeller(config_file.load(), FileSync(ROOT / "blacklist/blacklist.json"),
+                               FileSync(ROOT / "blacklist/seen.json"), console, config_file).start():
+            Display.info("Starting again with the new settings")
 
 
 if __name__ == "__main__":

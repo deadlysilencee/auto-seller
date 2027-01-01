@@ -25,6 +25,7 @@ class Item:
         self.creator_link = f"https://www.roblox.com/{creator_path}/{details['creatorTargetId']}"
         self.thumbnail = thumbnail or FAILED_IMAGE_URL
         self.auth = auth
+        self.price_book = None
         self.collectibles = []
         self.price_floor = None
         self.price_to_sell = None
@@ -37,28 +38,33 @@ class Item:
         # Console lines with the thumbnail: an empty list while loading, None when there is none.
         self.picture = None
 
-    async def prepare(self, undercut_amount, undercut_type):
-        parameters, listings = await asyncio.gather(
-            self.auth.request("GET", f"{self.api_url}/get-resale-parameters"),
-            self.auth.request("GET", f"{self.api_url}/resellers", params={"limit": 10}),
-        )
+    async def _find_lowest_offer(self, exact):
+        """Return (price, time). The list of offers is exact, and the price book saves requests."""
+        if self.price_book and not exact and (offer := await self.price_book.lowest(self.id)):
+            return offer
+        listings = await self.auth.request("GET", f"{self.api_url}/resellers", params={"limit": 10})
+        return min((row["price"] for row in listings["data"]), default=None), datetime.now()
+
+    def suggest_price(self, undercut_amount, undercut_type):
+        """Return the price to offer, or None without other offers to compare with."""
+        if not self.lowest_resale_price:
+            return None
+        own_price = min((copy.sale_price for copy in self.collectibles if copy.on_sale and copy.sale_price),
+                        default=None)
+        if own_price is not None and own_price <= self.lowest_resale_price:
+            # The cheapest offer is already ours, so match it instead of undercutting ourselves.
+            return max(self.price_floor, own_price)
+        return define_sale_price(undercut_amount, undercut_type, self.price_floor, self.lowest_resale_price)
+
+    async def prepare(self, undercut_amount, undercut_type, exact=False):
+        parameters, offer = await asyncio.gather(
+            self.auth.request("GET", f"{self.api_url}/get-resale-parameters"), self._find_lowest_offer(exact))
         floor = parameters.get("priceFloor")
         if type(floor) is not int or floor < 0:
             raise RobloxError(f"Roblox returned no valid resale price floor for {self.name}")
         self.price_floor = max(1, floor)
-        self.quoted_at = datetime.now()
-        rows = listings["data"]
-        self.lowest_resale_price = min((row["price"] for row in rows), default=None)
-        self.price_to_sell = None
-        if self.lowest_resale_price:
-            own_price = min((copy.sale_price for copy in self.collectibles if copy.on_sale and copy.sale_price),
-                            default=None)
-            if own_price is not None and own_price <= self.lowest_resale_price:
-                # The cheapest offer is already ours, so match it instead of undercutting ourselves.
-                self.price_to_sell = max(self.price_floor, own_price)
-            else:
-                self.price_to_sell = define_sale_price(undercut_amount, undercut_type,
-                                                       self.price_floor, self.lowest_resale_price)
+        self.lowest_resale_price, self.quoted_at = offer
+        self.price_to_sell = self.suggest_price(undercut_amount, undercut_type)
 
         try:
             history = await self.auth.request("GET", f"{self.api_url}/resale-data")

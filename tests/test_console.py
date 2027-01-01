@@ -8,8 +8,12 @@ from contextlib import redirect_stdout
 from functools import partial
 from unittest.mock import Mock, patch
 
-from core.console import HOVER, ConsoleExit, LiveConsole, Mouse, NumberField, Option, fit, parse_input
+from core.console import (HOVER, ConsoleExit, LiveConsole, Mouse, NumberField, Option, Terminal, TextField, fit,
+                          parse_input)
 from core.visuals import Display
+
+if os.name == "nt":
+    from core.console import _Key, _Record
 
 
 class ScriptedTerminal:
@@ -65,6 +69,52 @@ class ConsoleTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.TimeoutError):
                 await asyncio.wait_for(console.choose("Pick", OPTIONS), 0.3)
         self.assertFalse(console.terminal.events)
+
+    async def test_pasting_by_key_button_and_right_click(self):
+        for paste in ("paste", Mouse("paste", 0, 0), Mouse("click", 5, 5)):
+            with self.subTest(paste=paste):
+                console = FakeConsole(paste, "enter")
+                console.terminal.clipboard = lambda: " https://example.com \r\n"
+                self.assertEqual(await asyncio.wait_for(console.ask_text("Address", TextField("URL")), 2), "https://example.com")
+
+    async def test_question_about_leaving_stays_above_other_questions(self):
+        console = FakeConsole()
+        below = asyncio.create_task(console.choose("Menu", OPTIONS))
+        await asyncio.sleep(0.05)
+        console.interrupt()
+        question = asyncio.create_task(console.interject(console.choose("Question", OPTIONS)))
+        await asyncio.sleep(0.05)
+        for title, key in (("Exit AutoSeller?", "esc"), ("Question", "enter"), ("Menu", "enter")):
+            console.draw()
+            self.assertIn(title, "".join(console._last_lines))
+            console.terminal.events.append(key)
+            await asyncio.sleep(0.15)
+        self.assertEqual((question.result(), below.result()), ("a", "a"))
+
+    async def test_escape_cancels_a_question_but_never_exits(self):
+        self.assertIsNone(await asyncio.wait_for(FakeConsole("esc").ask_text("Name", TextField("Name")), 2))
+        console = FakeConsole("x", "esc", "esc", "y", "enter")
+        self.assertEqual(await asyncio.wait_for(console.ask_text("Name", TextField("Name"), cancel="Exit"), 2), "y")
+
+    async def test_long_text_scrolls(self):
+        console = FakeConsole("pagedown", "down", "2", lines=20)
+        rows = [[(f"row {number}", "")] for number in range(50)]
+        self.assertEqual(await asyncio.wait_for(console.read("Log", lambda width: rows, keys={"2": "next"}), 2), "next")
+        shown = "".join(console._last_lines)
+        self.assertIn("13–23 of 50", shown)
+        self.assertNotIn("row 11", shown)
+        self.assertIsNone(await asyncio.wait_for(FakeConsole("esc").read("Log", lambda width: rows), 2))
+
+    @unittest.skipUnless(os.name == "nt", "Windows console records")
+    async def test_pasted_letters_missing_from_the_keyboard_layout_are_read(self):
+        def key(down, code, char):
+            record = _Record(type=1)
+            record.event.key = _Key(down=down, repeat=1, code=code, char=char)
+            return record
+        # With a Russian layout, Windows types a pasted "a" as Alt and its number on the keypad.
+        records = [key(1, 0x12, "\0"), key(1, 0x69, "\0"), key(0, 0x69, "\0"), key(0, 0x12, "a"), key(1, 0x56, "\x16"),
+                   key(0, 0x56, "\x16"), key(0, 0x12, "\0")]
+        self.assertEqual([name for record in records for name in Terminal()._translate(record)], ["a", "paste"])
 
     async def test_menu_closes_when_the_item_changes(self):
         changed = asyncio.Event()
@@ -152,7 +202,7 @@ class ConsoleTests(unittest.IsolatedAsyncioTestCase):
     async def test_only_changed_lines_are_written_and_removed_ones_are_erased(self):
         console = FakeConsole()
         shown = ["one", "two", "three"]
-        console._view = lambda size: [[(text, "")] for text in shown]
+        console._screens[None] = (lambda size: [[(text, "")] for text in shown]), True
         console.draw()
         shown[1] = "new"
         console.draw()
@@ -164,8 +214,8 @@ class ConsoleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_small_window_keeps_the_menu(self):
         console = FakeConsole(columns=30, lines=8)
-        console._view = lambda size: [[(f"card {number}", "")] for number in range(20)]
-        console._body = lambda: [[("menu", "")]]
+        console._screens[None] = (lambda size: [[(f"card {number}", "")] for number in range(20)]), True
+        console._bodies[None] = lambda: [[("menu", "")]]
         console.draw()
         self.assertIn("\x1b[8;1H", console.output[-1])
         self.assertNotIn("\x1b[9;1H", console.output[-1])

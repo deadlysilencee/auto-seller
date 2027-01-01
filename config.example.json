@@ -1,13 +1,6 @@
 {
     "Cookie": "",
-    "Email_2FA": {
-        "Enabled": false,
-        "Email": "",
-        "App_Password": "",
-        "IMAP_Server": "imap.gmail.com"
-    },
     "Authenticator_2FA": {
-        "Enabled": false,
         "Secret": ""
     },
     "Discord_Rich_Presence": true,

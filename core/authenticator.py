@@ -13,16 +13,24 @@ class Authenticator:
     def __init__(self, secret):
         key = "".join(secret.split()).replace("-", "").upper()
         if not key:
-            raise ValueError("Set Secret in Authenticator_2FA")
+            raise ValueError("Enter the setup key of your authenticator app")
         try:
-            self._key = base64.b32decode(key + "=" * (-len(key) % 8))
+            self.key = base64.b32decode(key + "=" * (-len(key) % 8))
         except ValueError:
-            raise ValueError("Authenticator_2FA: Secret is not a valid setup key. Copy the key Roblox shows when you "
-                             "set up the authenticator, not a six-digit code") from None
+            self.key = b""
+        if len(self.key) < 10:
+            raise ValueError("This is not a whole setup key. Copy the key Roblox shows when you turn on "
+                             "Authenticator App, not a six-digit code")
         self._used_step = 0
 
+    @property
+    def current(self):
+        """The code an authenticator app shows right now, and the seconds until it changes."""
+        now = time()
+        return self.code_at(int(now // PERIOD)), int(PERIOD - now % PERIOD)
+
     def code_at(self, step):
-        digest = hmac.new(self._key, step.to_bytes(8, "big"), hashlib.sha1).digest()
+        digest = hmac.new(self.key, step.to_bytes(8, "big"), hashlib.sha1).digest()
         offset = digest[-1] & 15
         number = int.from_bytes(digest[offset:offset + 4], "big") & 0x7FFFFFFF
         return f"{number % 1_000_000:06}"

@@ -87,7 +87,7 @@ class CardTests(unittest.IsolatedAsyncioTestCase):
         seller.auth.session.get = get = self.reply(make_png([[(255, 0, 0, 255)] * 8] * 8))
         await seller._load_picture(item)
         get.assert_called_once_with(CDN)
-        rows = ["".join(text for text, _ in line) for line in seller.console_panel.view(seller.console.size())]
+        rows = ["".join(text for text, *_ in line) for line in seller.console_panel.view(seller.console.size())]
         card = [row for row in rows if row.startswith("  ▀")]
         self.assertEqual(len(card), PICTURE_HEIGHT)
         self.assertEqual(card[0].rstrip(), "  " + "▀" * PICTURE_WIDTH + "   Example")

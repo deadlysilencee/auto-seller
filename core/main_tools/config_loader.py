@@ -1,7 +1,6 @@
 import os
 
 from ..authenticator import Authenticator
-from ..mailbox import CodeMailbox, MailboxError
 from ..utils import is_webhook_exists
 
 __all__ = ("ConfigLoader",)
@@ -21,20 +20,13 @@ class ConfigLoader:
     def __init__(self, config: dict):
         self.presence_enabled = config.get("Discord_Rich_Presence", False)
 
-        email_2fa = config.get("Email_2FA", {})
-        self.mailbox = None
-        if email_2fa.get("Enabled", False):
-            self.mailbox = CodeMailbox(
-                email_2fa.get("IMAP_Server", "").strip().lower() or "imap.gmail.com",
-                email_2fa.get("Email", "").strip(),
-                (os.environ.get("ROBLOX_EMAIL_PASSWORD") or email_2fa.get("App_Password", "")).strip(),
-            )
-
-        authenticator = config.get("Authenticator_2FA", {})
-        self.authenticator = None
-        if authenticator.get("Enabled", False):
-            self.authenticator = Authenticator(
-                os.environ.get("ROBLOX_AUTHENTICATOR_SECRET") or authenticator.get("Secret", ""))
+        # A missing or damaged key does not stop the program here, because the console asks for it.
+        self.authenticator, self.authenticator_problem = None, ""
+        try:
+            self.authenticator = Authenticator(os.environ.get("ROBLOX_AUTHENTICATOR_SECRET")
+                                               or config.get("Authenticator_2FA", {}).get("Secret", ""))
+        except ValueError as error:
+            self.authenticator_problem = str(error)
 
         discord_bot = config.get("Discord_Bot", {})
         self.discord_bot = discord_bot.get("Enabled", False)
@@ -68,6 +60,8 @@ class ConfigLoader:
         self.under_cut_amount = under_cut.get("Value", 10)
 
     async def validate_config(self):
+        if not self.authenticator:
+            raise ValueError(self.authenticator_problem)
         if self.discord_bot and not (self.bot_token and self.bot_prefix):
             raise ValueError("Set the Discord bot token and command prefix")
         if self.under_cut_type not in self.under_cut_types:
@@ -79,13 +73,6 @@ class ConfigLoader:
             raise ValueError("Keep_Serials, Keep_Copy and Under_Cut.Value require non-negative integers")
         if self.under_cut_type == "percent" and self.under_cut_amount > 100:
             raise ValueError("Under_Cut.Value cannot exceed 100 percent")
-        if self.mailbox:
-            if not (self.mailbox.address and self.mailbox.password):
-                raise ValueError("Set Email and App_Password in Email_2FA")
-            try:
-                await self.mailbox.check()
-            except MailboxError as error:
-                raise ValueError(f"Email_2FA: {error}") from error
         for name, enabled, url in (("OnBuy", self.buy_webhook, self.buy_webhook_url),
                                    ("OnSale", self.sale_webhook, self.sale_webhook_url)):
             if enabled and not await is_webhook_exists(url):
