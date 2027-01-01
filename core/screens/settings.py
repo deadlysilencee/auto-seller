@@ -2,12 +2,12 @@
 import os
 from functools import partial
 
-from .clients import RobloxError
-from .console import NumberField, Option, TextField
-from .constants import WEBHOOK_PATTERN
-from .setup import check_ids, page, split_ids
-from .utils import is_webhook_exists
-from .visuals import Display
+from core.console import NumberField, Option, TextField
+from core.constants import WEBHOOK_PATTERN
+from core.display import Display
+from core.roblox.client import RobloxError
+from core.screens.setup import check_ids, page, split_ids
+from core.webhooks import is_webhook_exists
 
 NO_LIMIT = 999_999_999
 ORDERS = {"name": "by name", "creator": "by creator", "price": "by original price"}

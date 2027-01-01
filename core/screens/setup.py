@@ -4,11 +4,11 @@ import textwrap
 
 import aiohttp
 
-from .authenticator import Authenticator
-from .clients import RobloxError
-from .console import ACCENT, BOLD, DIM, YELLOW, ConsoleExit, NumberField, Option, TextField
-from .constants import VERSION
-from .visuals import Display
+from core.console import ACCENT, BOLD, DIM, YELLOW, ConsoleExit, NumberField, Option, TextField
+from core.constants import VERSION
+from core.display import Display
+from core.roblox.authenticator import Authenticator
+from core.roblox.client import RobloxError
 
 STEPS = 5
 COOKIE_HELP = (
@@ -144,7 +144,7 @@ class Setup:
 
         async def watch_file():
             nonlocal saved
-            saved = await self.seller.watch_cookie_file(rejected)
+            saved = await self.seller.cookie.watch_file(rejected)
             found.set()
 
         def check(text):

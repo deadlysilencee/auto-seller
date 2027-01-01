@@ -6,10 +6,10 @@ from contextlib import redirect_stdout
 from datetime import datetime, timedelta
 from unittest.mock import patch
 
-from core.clients import AccountError, RobloxError
-from core.console import Click, ConsoleExit, Mouse
-from core.visuals import Display
-from main import AutoSeller
+from core.console import ConsoleExit, Mouse
+from core.display import Display
+from core.roblox.client import AccountError, RobloxError
+from core.seller import AutoSeller
 from tests.test_console import FakeConsole
 from tests.test_marketplace import SECRET, copy_row
 
@@ -87,7 +87,7 @@ class Market:
 
 class SellerCase(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        settle = patch("core.console.SETTLE_SECONDS", 0)
+        settle = patch("core.console.live.SETTLE_SECONDS", 0)
         settle.start()
         self.addCleanup(settle.stop)
 
@@ -104,17 +104,17 @@ class SellerCase(unittest.IsolatedAsyncioTestCase):
     async def load(self, **settings):
         seller = self.make(**settings)
         await seller.auth.fetch_user_info()
-        await seller._load_items()
+        await seller.inventory.open()
         self.addAsyncCleanup(self.close)
         return seller
 
     async def close(self):
         self.market.pause.set()
-        if self.seller._inventory_task:
-            self.seller._inventory_task.cancel()
-        self.seller.inventory_loading = False
-        self.seller._found.set()
-        await asyncio.gather(*self.seller._listing_tasks, *filter(None, (self.seller._prefetch_task,)),
+        if self.seller.inventory.search_task:
+            self.seller.inventory.search_task.cancel()
+        self.seller.inventory.loading = False
+        self.seller.inventory._found.set()
+        await asyncio.gather(*self.seller.queue.tasks, *filter(None, (self.seller.inventory.next_task,)),
                              return_exceptions=True)
         await self.seller.auth.close_session()
 
@@ -122,7 +122,7 @@ class SellerCase(unittest.IsolatedAsyncioTestCase):
         self.reports.append((item.id, listing.summary))
 
     async def settle(self):
-        await asyncio.wait_for(asyncio.gather(*self.seller._listing_tasks), 2)
+        await asyncio.wait_for(asyncio.gather(*self.seller.queue.tasks), 2)
         if self.seller._advance_task:
             await asyncio.wait_for(self.seller._advance_task, 2)
 
@@ -145,7 +145,7 @@ class PriceTests(SellerCase):
         self.market.catalog = dict.fromkeys(self.market.copies, 200)
         self.market.calls = []
         await self.seller.auth.fetch_user_info()
-        await self.seller._load_items()
+        await self.seller.inventory.open()
         return self.seller
 
     def count(self, ending):
@@ -160,10 +160,10 @@ class PriceTests(SellerCase):
     async def test_old_prices_are_renewed_together(self):
         seller = await self.open_all()
         self.market.catalog = dict.fromkeys(self.market.copies, 300)
-        seller.price_book.lifetime = timedelta(0)
-        seller.price_book._offers = {number: (price, when - timedelta(hours=1))
-                                     for number, (price, when) in seller.price_book._offers.items()}
-        seller.price_book.lifetime = timedelta(minutes=1)
+        seller.inventory.price_book.lifetime = timedelta(0)
+        seller.inventory.price_book._offers = {number: (price, when - timedelta(hours=1))
+                                     for number, (price, when) in seller.inventory.price_book._offers.items()}
+        seller.inventory.price_book.lifetime = timedelta(minutes=1)
         planned = await seller.plan_batch(6)
         self.assertEqual([item.price_to_sell for item in planned], [199, *[299] * 5])
         self.assertEqual(self.count("/catalog/items/details"), 2)
@@ -172,8 +172,8 @@ class PriceTests(SellerCase):
         self.make(market=Market(count=3))
         self.market.catalog, self.market.calls = {1: 0, 2: 150}, []
         await self.seller.auth.fetch_user_info()
-        await self.seller._load_items()
-        await self.seller._load_position(2)
+        await self.seller.inventory.open()
+        await self.seller.inventory.load_position(2)
         # Nobody sells the first one. The catalog says nothing about the third, so its list of offers counts.
         self.assertEqual([item.price_to_sell for item in self.seller.items], [None, 149, 100])
         self.assertEqual(self.count("/resellers"), 1)
@@ -194,10 +194,10 @@ class QueueTests(SellerCase):
         second = seller.current
         await seller.apply_action(second, "sell", report=self.report)
         await asyncio.sleep(0)
-        self.assertEqual((seller.listings[first.id].summary, seller.listings[second.id].summary),
+        self.assertEqual((seller.queue.listings[first.id].summary, seller.queue.listings[second.id].summary),
                          ("Listing now, 0 done", "Waiting in the queue"))
-        self.assertTrue(seller.cancel_listing(second))
-        self.assertFalse(seller.cancel_listing(second))
+        self.assertTrue(seller.queue.cancel(second))
+        self.assertFalse(seller.queue.cancel(second))
         self.market.pause.set()
         await self.settle()
         self.assertEqual(self.market.changes, [("1a", 100)])
@@ -213,7 +213,7 @@ class QueueTests(SellerCase):
         await asyncio.sleep(0.01)
         with self.assertRaisesRegex(ValueError, "Cancel the listing"):
             await seller.take_off_sale(item)
-        self.assertTrue(seller.cancel_listing(item))
+        self.assertTrue(seller.queue.cancel(item))
         self.market.pause.set()
         await self.settle()
         self.assertEqual(self.market.changes, [("1a", 100)])
@@ -234,7 +234,7 @@ class QueueTests(SellerCase):
         self.assertEqual(seller.seen, {1})
         await seller.take_off_sale(item)
         self.assertFalse(seller.seen)
-        self.assertNotIn(item.id, seller.listings)
+        self.assertNotIn(item.id, seller.queue.listings)
 
     async def test_series_lists_the_confirmed_items_and_offers_the_others(self):
         market = Market(count=5)
@@ -246,7 +246,7 @@ class QueueTests(SellerCase):
         planned[1].price_to_sell = 999
         with self.assertRaisesRegex(ValueError, "Hat 3 has changed"):
             await seller.sell_batch(entries, self.report)
-        self.assertFalse(seller.listings)
+        self.assertFalse(seller.queue.listings)
         planned[1].price_to_sell = 100
         await seller.sell_batch(entries[:2], self.report)
         await self.settle()
@@ -266,13 +266,13 @@ class QueueTests(SellerCase):
         await seller.sell_batch([(item, item.price_to_sell) for item in planned], self.report)
         await self.settle()
         self.assertEqual(self.market.changes, [("2a", 100)])
-        self.assertEqual([seller.listings[number].error for number in (1, 2, 3, 4)],
+        self.assertEqual([seller.queue.listings[number].error for number in (1, 2, 3, 4)],
                          ["HTTP 400", None, "Needs attention", "the queue stopped at Hat 3"])
         self.assertTrue(seller.done)
 
     async def test_item_loaded_long_ago_gets_new_prices_before_it_is_shown(self):
         seller = await self.load()
-        self.assertTrue(await seller._load_position(1))
+        self.assertTrue(await seller.inventory.load_position(1))
         self.market.lowest[2] = 300
         seller.items[1].quoted_at -= timedelta(minutes=5)
         await seller.apply_action(seller.current, "skip", report=self.report)
@@ -309,7 +309,7 @@ class ConsoleSellingTests(SellerCase):
     def wait_for_listings(self):
         """Return an event that holds the script back until the queue is empty."""
         def event():
-            if self.seller.pending_listings:
+            if self.seller.queue.pending_count:
                 self.console.terminal.events.insert(0, event)
         return event
 
@@ -374,7 +374,7 @@ class ConsoleSellingTests(SellerCase):
                 self.console.terminal.events[:] = ([] if auto else ["enter", "enter"])
 
                 async def leave():
-                    while not self.seller.listings:
+                    while not self.seller.queue.listings:
                         await asyncio.sleep(0.01)
                     await asyncio.sleep(0.2)
                     self.console.interrupt()
@@ -433,11 +433,11 @@ class ConsoleSellingTests(SellerCase):
         self.assertRegex(shown[1], r"AutoSeller v.*Settings \(S\).*Average price by day .* 180 days")
         self.assertEqual(place(shown), (1, 16))
         self.assertEqual([place(rows(lines)) for lines in (30, 50, 90)], [(1, 9), (1, 24), (1, 30)])
-        seller.cookie_expired = True  # This message is wider than the room on the left.
+        seller.cookie.expired = True  # This message is wider than the room on the left.
         shown = rows(42)
         self.assertTrue(shown[4].endswith("save it"))
         self.assertEqual(place(shown), (5, 14))
-        seller.cookie_expired = False
+        seller.cookie.expired = False
         # Without the picture the line with the account needs the whole width.
         seller.current.picture = None
         self.assertEqual(place(rows(42))[0], 3)

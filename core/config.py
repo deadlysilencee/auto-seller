@@ -1,9 +1,107 @@
+"""The settings in config.json, and the lists of items AutoSeller keeps in files."""
+import json
 import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
-from ..authenticator import Authenticator
-from ..utils import is_webhook_exists
+from core.roblox.authenticator import Authenticator
+from core.webhooks import is_webhook_exists
 
-__all__ = ("ConfigLoader",)
+
+def load_file(path):
+    with open(path, encoding="utf-8-sig") as source:
+        return json.load(source)
+
+
+class FileSync(set):
+    def __init__(self, filename):
+        self.filename = Path(filename)
+        items = load_file(self.filename) if self.filename.exists() else []
+        if not isinstance(items, list):
+            raise ValueError(f"Expected a list of asset IDs in {filename}")
+        super().__init__(int(item) for item in items)
+
+    def _save(self, items):
+        self.filename.parent.mkdir(parents=True, exist_ok=True)
+        output = NamedTemporaryFile(mode="w", dir=self.filename.parent, delete=False)
+        path = Path(output.name)
+        try:
+            with output:
+                json.dump(sorted(items), output)
+            os.replace(path, self.filename)
+        finally:
+            path.unlink(missing_ok=True)
+
+    def add(self, item):
+        if item not in self:
+            self._save(self | {item})
+            super().add(item)
+
+    def discard(self, item):
+        if item in self:
+            self._save(self - {item})
+            super().discard(item)
+
+    def clear(self):
+        self._save(set())
+        super().clear()
+
+
+class ConfigFile:
+    """Reads config.json and changes single settings in it. Everything else in the file stays."""
+
+    def __init__(self, filename, template=None):
+        self.filename = Path(filename)
+        self.template = template
+
+    def load(self):
+        """Return the settings, or the template before the first start."""
+        source = self.filename if self.filename.exists() or not self.template else self.template
+        try:
+            config = load_file(source)
+        except ValueError as error:
+            raise ValueError(f"{source.name} has a typo: {error}") from None
+        if not isinstance(config, dict):
+            raise ValueError(f"{source.name} must start with a brace, like config.example.json")
+        return config
+
+    def save(self, changes):
+        """Store values such as {("Auto_Sell", "Keep_Copy"): 1} and return all settings."""
+        config = self.load()
+        for (*groups, name), value in changes.items():
+            target = config
+            for group in groups:
+                target = target.setdefault(group, {})
+            target[name] = value
+        self._write(f"{json.dumps(config, indent=4, ensure_ascii=False)}\n".encode())
+        return config
+
+    def read_cookie(self):
+        try:
+            return load_file(self.filename).get("Cookie", "").strip()
+        except (OSError, ValueError, AttributeError):  # The user may be in the middle of saving the file.
+            return ""
+
+    def replace_cookie(self, old, new):
+        """Return False if the file holds a different cookie, for example one the user has just pasted."""
+        if self.read_cookie() != old:
+            return False
+        original = self.filename.read_bytes()
+        updated = original.replace(old.encode(), json.dumps(new)[1:-1].encode())
+        if json.loads(updated.decode("utf-8-sig")) != {**load_file(self.filename), "Cookie": new}:
+            return False
+        self._write(updated)
+        return True
+
+    def _write(self, data):
+        output = NamedTemporaryFile(dir=self.filename.parent, delete=False)
+        path = Path(output.name)
+        try:
+            with output:
+                output.write(data)
+            os.replace(path, self.filename)
+        finally:
+            path.unlink(missing_ok=True)
 
 
 def read_ids(name, values):

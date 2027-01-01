@@ -1,3 +1,4 @@
+"""One copy of a limited item."""
 from dataclasses import dataclass
 from typing import Optional
 

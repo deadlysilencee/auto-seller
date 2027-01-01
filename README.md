@@ -106,6 +106,19 @@ auto-seller saves the new cookie whenever Roblox renews it. If the cookie expire
 
 In the settings you can also check the cookie, change the account, or get a fresh cookie from Roblox. A fresh cookie signs out your browser and all other devices.
 
+## Project structure
+
+| Path | What is there |
+| --- | --- |
+| `main.py` | Starts the program |
+| `core/seller.py` | The course of a run and the user's decisions |
+| `core/inventory.py`, `core/listings.py` | Loading items, and the queue that lists them |
+| `core/roblox/` | Requests to Roblox, the authenticator, items and their copies |
+| `core/console/` | The console: keys, mouse, buttons and fields |
+| `core/screens/` | What the console shows: items, activity, settings and the first setup |
+| `core/graphics/` | Pictures and price charts |
+| `discord_bot/` | The Discord panel |
+
 ## Tests
 
 ```

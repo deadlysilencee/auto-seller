@@ -6,8 +6,8 @@ from datetime import date, timedelta
 from itertools import groupby
 from typing import NamedTuple
 
-from .console import YELLOW, Area
-from .visuals import BaseColors
+from core.console.parts import YELLOW, Area
+from core.display import BaseColors
 
 PERIODS = (180, 90, 30)
 

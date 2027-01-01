@@ -2,7 +2,7 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from core.picture import decode_png
+from core.graphics.picture import decode_png
 from discord_bot.visuals.view import BatchReview, ControlPanel
 from tests.test_selling import Market, SellerCase
 
@@ -65,7 +65,7 @@ class DiscordPanelTests(SellerCase):
         # A click made while the button still said "Sell for 100" must not sell for another price.
         await panel.sell_button.callback(stale)
         self.assertIn("changed", stale.followup.send.await_args.args[0])
-        self.assertFalse(seller.listings)
+        self.assertFalse(seller.queue.listings)
 
         self.market.pause.clear()
         await self.click(panel.sell_button)
@@ -104,7 +104,7 @@ class DiscordPanelTests(SellerCase):
         market.copies[1][0].update(saleState="OnSale", price=300)
         market.catalog = dict.fromkeys(market.copies, 290)
         market.offers = {1: [("x", 290), ("1a", 300), ("y", 310)]}
-        with patch("main.PLACE_DELAY", 0):
+        with patch("core.seller.PLACE_DELAY", 0):
             seller = await self.open(market=market)
             while seller._side_tasks:
                 await asyncio.sleep(0)
@@ -175,7 +175,7 @@ class DiscordPanelTests(SellerCase):
             await (review.confirm_button if change else review.cancel_button).callback(interaction)
             self.assertIn("has changed" if change else "Nothing was listed",
                           interaction.edit_original_response.await_args.kwargs["content"])
-        self.assertFalse(seller.listings)
+        self.assertFalse(seller.queue.listings)
 
     async def test_stop_queue_button(self):
         seller = await self.open(market=Market(count=3))

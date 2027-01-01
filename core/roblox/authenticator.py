@@ -1,3 +1,4 @@
+"""Codes of the authenticator app."""
 import asyncio
 import base64
 import hashlib

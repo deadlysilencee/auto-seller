@@ -2,8 +2,8 @@ import discord
 from discord import app_commands
 from discord.ext.commands import Bot, Context, when_mentioned
 
-from core.visuals import Display
-from .visuals.view import ControlPanel
+from core.display import Display
+from discord_bot.visuals.view import ControlPanel
 
 
 async def start(seller):

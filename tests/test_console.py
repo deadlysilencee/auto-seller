@@ -8,13 +8,14 @@ from contextlib import redirect_stdout
 from functools import partial
 from unittest.mock import Mock, patch
 
-from core.console import (BOLD, HOVER, Area, ConsoleExit, LiveConsole, Mouse, NumberField, Option, Terminal, TextField,
-                          fit, parse_input)
-from core.picture import BASIC_BLOCKS
-from core.visuals import Display
+from core.console import BOLD, HOVER, Area, ConsoleExit, LiveConsole, Mouse, NumberField, Option, Terminal, TextField
+from core.console.parts import fit
+from core.console.terminal import parse_input
+from core.display import Display
+from core.graphics.picture import BASIC_BLOCKS
 
 if os.name == "nt":
-    from core.console import _Key, _Record
+    from core.console.terminal import _Key, _Record
 
 
 class ScriptedTerminal:
@@ -51,7 +52,7 @@ OPTIONS = [Option("a", "First"), Option("b", "Second", enabled=False), Option("c
 
 class ConsoleTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        settle = patch("core.console.SETTLE_SECONDS", 0)
+        settle = patch("core.console.live.SETTLE_SECONDS", 0)
         settle.start()
         self.addCleanup(settle.stop)
 
@@ -122,7 +123,7 @@ class ConsoleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_held_enter_does_not_confirm_the_next_menu(self):
         console = FakeConsole("enter", "enter")
-        with patch("core.console.SETTLE_SECONDS", 5):
+        with patch("core.console.live.SETTLE_SECONDS", 5):
             with self.assertRaises(asyncio.TimeoutError):
                 await asyncio.wait_for(console.choose("Pick", OPTIONS), 0.3)
         self.assertFalse(console.terminal.events)
@@ -214,7 +215,7 @@ class ConsoleTests(unittest.IsolatedAsyncioTestCase):
         def replace():
             shown[:] = [Option("sell", "Try again")]
         console = FakeConsole()
-        with patch("core.console.SETTLE_SECONDS", 0.2):
+        with patch("core.console.live.SETTLE_SECONDS", 0.2):
             task = asyncio.create_task(console.choose("Pick", lambda: list(shown)))
             await asyncio.sleep(0.3)  # The protection of a new menu is over.
             replace()

@@ -4,9 +4,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from core.authenticator import Authenticator
-from core.clients import AccountError, Auth, read_challenge
-from core.main_tools import ConfigLoader
+from core.config import ConfigLoader
+from core.roblox.authenticator import Authenticator
+from core.roblox.client import AccountError, Auth, read_challenge
 from tests.test_marketplace import SECRET
 
 LISTING_URL = "https://apis.roblox.com/marketplace-sales/v1/item/item-a/instance/a/resale"
@@ -42,7 +42,7 @@ class ConfirmationTests(unittest.IsolatedAsyncioTestCase):
         self.accept = True
         self.reject_code = False
         self.details = [{"challengeId": "inner", "actionType": "Generic"}]  # The last one repeats.
-        with patch("core.clients.ClientSession", return_value=SimpleNamespace(request=self.respond)):
+        with patch("core.roblox.client.ClientSession", return_value=SimpleNamespace(request=self.respond)):
             self.auth = Auth("cookie", Authenticator(SECRET))
         self.auth.authenticator.next_code = AsyncMock(return_value="287082")
         self.auth.user_id = 42
@@ -174,8 +174,8 @@ class AuthenticatorTests(unittest.IsolatedAsyncioTestCase):
             clock[0] += seconds
 
         authenticator = Authenticator(SECRET)
-        with patch("core.authenticator.time", side_effect=lambda: clock[0]), \
-             patch("core.authenticator.asyncio.sleep", side_effect=advance):
+        with patch("core.roblox.authenticator.time", side_effect=lambda: clock[0]), \
+             patch("core.roblox.authenticator.asyncio.sleep", side_effect=advance):
             codes = [await authenticator.next_code() for _ in range(3)]
         self.assertEqual(codes, [authenticator.code_at(step) for step in (101, 102, 103)])
 

@@ -2,9 +2,9 @@ import unittest
 from datetime import date, timedelta
 from time import perf_counter
 
-from core.chart import (BACKGROUND, JUMP_COLOR, POINTED, PRICE_COLOR, History, Plot, TextChart, make_axis, png_chart,
-                        read_history, usual_range)
-from core.picture import decode_png
+from core.graphics.chart import (BACKGROUND, JUMP_COLOR, POINTED, PRICE_COLOR, History, Plot, TextChart, make_axis,
+                                 png_chart, read_history, usual_range)
+from core.graphics.picture import decode_png
 
 TODAY = date(2027, 1, 1)
 

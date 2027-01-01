@@ -6,10 +6,10 @@ from io import BytesIO
 import discord
 from discord.ui import Select, View, button, select
 
-from core.chart import PERIODS, png_chart
-from core.clients import RobloxError
-from .embeds import custom_embed
-from .popups import NumberPopup
+from core.graphics.chart import PERIODS, png_chart
+from core.roblox.client import RobloxError
+from discord_bot.visuals.embeds import custom_embed
+from discord_bot.visuals.popups import NumberPopup
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +48,7 @@ class ControlPanel(View):
         self.seller.control_panel = self
         self._look_up_place()
         if not self.seller.advancing:
-            self.seller.load_ahead()
+            self.seller.inventory.load_ahead()
 
     def stop(self):
         self.closed.set()
@@ -85,7 +85,7 @@ class ControlPanel(View):
 
     def make_embed(self):
         embed = self._make_item_embed()
-        if self.seller.cookie_expired:
+        if self.seller.cookie.expired:
             embed.add_field(name="Roblox cookie expired", inline=False,
                             value="Paste a new one into the console. AutoSeller will continue by itself.")
         return embed
@@ -116,7 +116,7 @@ class ControlPanel(View):
         self.back_button.disabled = self.index == 0
         self.next_button.disabled = self.index >= self.last_page and not (item is None and self.seller.advance_error)
         self.several_button.disabled = self.seller.done or self.seller.advancing
-        self.queue_button.disabled = not self.seller.queued_count
+        self.queue_button.disabled = not self.seller.queue.queued_count
         # The ID carries what the button did when it was drawn, so a late click cannot act on another item or price.
         for control in (self.sell_button, self.price_button, self.blacklist_button, self.skip_button,
                         self.unlist_button, self.refresh_button, self.suggestion_select):
@@ -125,12 +125,12 @@ class ControlPanel(View):
 
     def _make_item_embed(self):
         item = self.item
-        listing = self.seller.listings.get(item.id) if item else None
+        listing = self.seller.queue.listings.get(item.id) if item else None
         self._update_controls(item, listing)
-        pending = self.seller.pending_listings
+        pending = self.seller.queue.pending_count
         if item is None:
             if self.seller.done:
-                return custom_embed("End of inventory", f"Listed {self.seller.total_sold} copies · {pending} pending")
+                return custom_embed("End of inventory", f"Listed {self.seller.queue.total_sold} copies · {pending} pending")
             if self.seller.advance_error:
                 return custom_embed("Could not load the next item", f"{self.seller.advance_error}\nUse → to retry.")
             return custom_embed("Loading next item", f"{pending} listings pending")
@@ -152,9 +152,9 @@ class ControlPanel(View):
         embed.set_author(name=f"{item.kind} · {item.creator_name}", url=item.creator_link)
         embed.set_thumbnail(url=item.thumbnail)
         checked = f" · prices from {item.quoted_at:%H:%M}" if item.quoted_at else ""
-        total, left = self.seller.item_count, self.seller.left_count
+        total, left = self.seller.inventory.total, self.seller.left_count
         filled = (total - left) * 10 // total
-        embed.set_footer(text=f"{'▰' * filled}{'▱' * (10 - filled)} Item {self.index + 1} of {self.seller.shown_total} · {left} left · "
+        embed.set_footer(text=f"{'▰' * filled}{'▱' * (10 - filled)} Item {self.index + 1} of {self.seller.inventory.shown_total} · {left} left · "
                               f"{pending} pending{checked}")
         return embed
 
@@ -267,9 +267,9 @@ class ControlPanel(View):
     async def unlist_button(self, interaction, component):
         async def work(item):
             # While the item is being listed, this button says "Cancel listing".
-            listing = self.seller.listings.get(item.id)
+            listing = self.seller.queue.listings.get(item.id)
             if listing and listing.pending:
-                self.seller.cancel_listing(item)
+                self.seller.queue.cancel(item)
             else:
                 await self.seller.take_off_sale(item)
         await self._run(interaction, self.item, component, work)
@@ -315,7 +315,7 @@ class ControlPanel(View):
         if self.closed.is_set() or seller.done:
             await interaction.response.send_message("No items left to sell.", ephemeral=True)
             return
-        limit = min(seller.batch_limit, len(seller.items) - seller.current_index + seller.pending_item_count)
+        limit = min(seller.batch_limit, len(seller.items) - seller.current_index + seller.inventory.pending_count)
         await interaction.response.send_modal(NumberPopup(
             "Sell several items", f"How many items, 1 to {limit}", partial(self._plan_batch, limit), min(10, limit)))
 
@@ -339,7 +339,7 @@ class ControlPanel(View):
     @button(label="Stop queue", style=discord.ButtonStyle.danger, row=3)
     async def queue_button(self, interaction, _):
         await interaction.response.defer()
-        self.seller.stop_queue()
+        self.seller.queue.stop()
         await self.refresh()
 
     @button(label="Close panel", style=discord.ButtonStyle.danger, row=3)

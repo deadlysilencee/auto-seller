@@ -9,11 +9,12 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import aiohttp
 
-from core.console_panel import PICTURE_HEIGHT, PICTURE_MIN_COLUMNS, PICTURE_MIN_LINES, PICTURE_WIDTH
-from core.instances import Item
-from core.console import HOVER, Click, ask_graphics, parse_graphics, parse_input
-from core.picture import BASIC_BLOCKS, Graphics, Pixels, decode_png, render, render_aside
-from main import AutoSeller
+from core.console import HOVER, Click
+from core.console.terminal import ask_graphics, parse_graphics, parse_input
+from core.graphics.picture import BASIC_BLOCKS, Graphics, Pixels, decode_png, render, render_aside
+from core.roblox.item import Item
+from core.screens.panel import PICTURE_HEIGHT, PICTURE_MIN_COLUMNS, PICTURE_MIN_LINES, PICTURE_WIDTH
+from core.seller import AutoSeller
 from tests.test_console import FakeConsole
 
 CDN = "https://tr.rbxcdn.com/picture/150/150/Hat/Png"
@@ -118,7 +119,7 @@ class PictureTests(unittest.TestCase):
         self.assertEqual(list(parse_input(windows + "5")), ["5"])
 
     def test_silent_terminal_does_not_hold_up_the_start(self):
-        with patch("core.console.GRAPHICS_TIMEOUT", 0.05), patch("sys.stdout"):
+        with patch("core.console.terminal.GRAPHICS_TIMEOUT", 0.05), patch("sys.stdout"):
             self.assertIsNone(ask_graphics(lambda: ""))
             parts = iter(("\x1b[6;20;", "10t\x1b[?61;4", ";6c"))
             self.assertEqual(ask_graphics(lambda: next(parts)), Graphics(10, 20))
@@ -168,7 +169,7 @@ class CardTests(unittest.IsolatedAsyncioTestCase):
         item = Item({"id": 11, "name": "Example", "collectibleItemId": "item-a", "creatorTargetId": 5},
                     seller.auth, CDN)
         item.price_floor, item.price_to_sell, item.lowest_resale_price = 5, 98_000, 100_000
-        seller._items[item.id] = item
+        seller.inventory._items[item.id] = item
         return seller, item
 
     @staticmethod
@@ -180,7 +181,7 @@ class CardTests(unittest.IsolatedAsyncioTestCase):
     async def test_picture_is_loaded_without_the_cookie_and_shown_beside_the_prices(self):
         seller, item = self.make_seller(columns=PICTURE_MIN_COLUMNS)
         seller.auth.session.get = get = self.reply(make_png([[(255, 0, 0, 255)] * 8] * 8))
-        await seller._load_picture(item)
+        await seller.pictures._load_picture(item)
         get.assert_called_once_with(CDN)
         rows = ["".join(text for text, *_ in line) for line in seller.console_panel.view(seller.console.size())]
         card = [row for row in rows if row.startswith("  █")]
@@ -204,7 +205,7 @@ class CardTests(unittest.IsolatedAsyncioTestCase):
         console = seller.console
         console.terminal.graphics = Graphics(10, 20, (12, 12, 12))
         seller.auth.session.get = self.reply(make_png([[(255, 0, 0, 255)] * 8] * 8))
-        await seller._load_picture(item)
+        await seller.pictures._load_picture(item)
         strip = item.picture[0][0][2]
         self.assertIsInstance(strip, Pixels)
         with console.screen(seller.console_panel.view):
@@ -245,5 +246,5 @@ class CardTests(unittest.IsolatedAsyncioTestCase):
         for get in (self.reply(b"<html>"), self.reply(error=aiohttp.ClientError()), Mock(side_effect=asyncio.TimeoutError)):
             item.picture = []
             seller.auth.session.get = get
-            await seller._load_picture(item)
+            await seller.pictures._load_picture(item)
             self.assertIsNone(item.picture)

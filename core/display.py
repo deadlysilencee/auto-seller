@@ -1,3 +1,4 @@
+"""Messages for the user."""
 from datetime import datetime
 
 from rgbprint import Color

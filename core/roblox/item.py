@@ -1,12 +1,22 @@
+"""One limited item: its copies, offers, prices and listing."""
 import asyncio
 from datetime import datetime, timedelta
 
-from ..chart import read_history
-from ..clients import RobloxError
-from ..constants import FAILED_IMAGE_URL
-from ..utils import define_sale_price
-from ..visuals import Display
-from .collectible import Collectible
+from core.constants import FAILED_IMAGE_URL
+from core.display import Display
+from core.graphics.chart import read_history
+from core.roblox.client import RobloxError
+from core.roblox.collectible import Collectible
+
+
+def define_sale_price(undercut_amount, undercut_type, limit_price, lowest_price):
+    if undercut_type in ("robux", "amount"):
+        target = lowest_price - undercut_amount
+    else:
+        target = round(lowest_price * (100 - undercut_amount) / 100)
+        if undercut_amount:  # Rounding must not cancel the undercut on cheap items.
+            target = min(target, lowest_price - 1)
+    return max(1, limit_price, target)
 
 
 class Item:

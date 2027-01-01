@@ -7,13 +7,13 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import discord
 
-from core.clients import AccountError, Auth, RobloxError
-from core.instances import Item
-from core.main_tools import BuyChecker
-from core.utils import FileSync, define_sale_price
+from core.config import FileSync
+from core.purchases import BuyChecker
+from core.roblox.client import AccountError, Auth, RobloxError
+from core.roblox.item import Item, define_sale_price
+from core.seller import AutoSeller
 from discord_bot import start as start_discord
 from discord_bot.visuals.view import ControlPanel
-from main import AutoSeller
 
 # The shared secret from the RFC 6238 test vectors.
 SECRET = "GEZD GNBV GY3T QOJQ GEZD GNBV GY3T QOJQ"
@@ -93,7 +93,7 @@ class SellingTests(unittest.IsolatedAsyncioTestCase):
 
     async def load(self):
         await self.seller.auth.fetch_user_info()
-        await self.seller._load_items()
+        await self.seller.inventory.open()
 
     async def test_entry_point_lists_copies_once_and_exits(self):
         self.seller.console.choose = AsyncMock(return_value="keep")
@@ -102,7 +102,7 @@ class SellingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([{"itemType": "Asset", "id": i} for i in (11, 22)], self.api.catalog_request)
         self.assertIn("Hat", self.api.inventory_params[0]["assetTypes"])
         self.assertEqual(self.api.inventory_params[1]["cursor"], "more&items")
-        self.assertEqual(self.seller.total_sold, 2)
+        self.assertEqual(self.seller.queue.total_sold, 2)
         self.assertEqual(self.seller.seen, {11})
         self.assertEqual(self.api.patches, [
             (f"https://apis.roblox.com/marketplace-sales/v1/item/item-a/instance/{i}/resale",
@@ -114,11 +114,11 @@ class SellingTests(unittest.IsolatedAsyncioTestCase):
         await self.load()
         self.api.fail_instance = "b"
         self.seller.sale_webhook = True
-        self.seller.send_sale_webhook = AsyncMock()
+        self.seller.queue.send_sale_webhook = AsyncMock()
         with self.assertRaisesRegex(RobloxError, "403"):
             await self.seller.apply_action(self.seller.current, "sell")
-        self.seller.send_sale_webhook.assert_awaited_once_with(self.seller.current, 1)
-        self.assertEqual(self.seller.total_sold, 1)
+        self.seller.queue.send_sale_webhook.assert_awaited_once_with(self.seller.current, 1)
+        self.assertEqual(self.seller.queue.total_sold, 1)
         self.assertFalse(self.seller.seen)
         self.api.fail_instance = None
         await self.seller.apply_action(self.seller.current, "sell")
@@ -147,13 +147,13 @@ class SellingTests(unittest.IsolatedAsyncioTestCase):
         async def get_details(ids, auth):
             return {asset_id: details[asset_id] for asset_id in ids}
 
-        with patch("main.get_items_details", new=get_details), \
-             patch("main.get_resellable_ids", new=AsyncMock(return_value={11, 22})):
+        with patch("core.inventory.get_items_details", new=get_details), \
+             patch("core.inventory.get_resellable_ids", new=AsyncMock(return_value={11, 22})):
             await self.load()
 
         first = self.seller.current
         self.assertEqual(first.id, 11)
-        self.assertEqual(self.seller.pending_item_count, 1)
+        self.assertEqual(self.seller.inventory.pending_count, 1)
         self.assertEqual(next_checks, 0)
         with self.assertRaisesRegex(RobloxError, "503"):
             await self.seller.apply_action(first, "sell")
@@ -163,7 +163,7 @@ class SellingTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.seller.apply_action(first, "sell"))
         self.assertEqual(self.seller.current.id, 22)
         self.assertEqual(self.seller.current.price_to_sell, 96)
-        self.assertEqual(self.seller.pending_item_count, 0)
+        self.assertEqual(self.seller.inventory.pending_count, 0)
         self.assertEqual(next_checks, 2)
         self.assertEqual(len(self.api.patches), 2)
 
@@ -208,7 +208,7 @@ class SellingTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(own=own, lowest=lowest):
                 self.api.copies = [copy_row("mine", price=own), copy_row("a"), copy_row("b")]
                 self.api.lowest = lowest
-                self.seller._items.clear()
+                self.seller.inventory._items.clear()
                 await self.load()
                 self.assertEqual(self.seller.current.price_to_sell, expected)
 
@@ -226,12 +226,12 @@ class SellingTests(unittest.IsolatedAsyncioTestCase):
         item = self.seller.current
         applied = await asyncio.gather(self.seller.apply_action(item, "sell"), self.seller.apply_action(item, "sell"))
         self.assertEqual(applied, [True, False])
-        self.assertEqual(self.seller.total_sold, 2)
+        self.assertEqual(self.seller.queue.total_sold, 2)
 
     async def test_manual_console_sets_an_explicit_price_with_no_offers(self):
         self.api.lowest = None
         self.seller.auto_sell = False
-        answers = patch("core.console.aioconsole.ainput", new=AsyncMock(side_effect=["1", "2", "90", "125", "1", "1", "1"]))
+        answers = patch("core.console.plain.aioconsole.ainput", new=AsyncMock(side_effect=["1", "2", "90", "125", "1", "1", "1"]))
         with answers as ainput:
             await self.seller.start()
         self.assertEqual(ainput.await_count, 7)
@@ -240,7 +240,7 @@ class SellingTests(unittest.IsolatedAsyncioTestCase):
     async def test_blacklisted_card_in_catalog_response_is_never_listed(self):
         self.seller.blacklist.add(11)
         await self.seller.start()
-        self.assertEqual(self.seller.total_sold, 0)
+        self.assertEqual(self.seller.queue.total_sold, 0)
         self.assertFalse(self.seller.seen)
         self.assertFalse(self.api.patches)
 
@@ -260,7 +260,7 @@ class SellingTests(unittest.IsolatedAsyncioTestCase):
     def queue_second_item(self):
         second = Item({"id": 22, "name": "Second", "collectibleItemId": "item-b", "creatorTargetId": 5},
                       self.seller.auth)
-        self.seller._pending_items.append(second)
+        self.seller.inventory.pending.append(second)
 
         async def request(method, url, **kwargs):
             if url.endswith("/item-b/resellable-instances"):
@@ -290,10 +290,10 @@ class SellingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_auto_mode_gives_up_when_the_next_item_never_loads(self):
         await self.load()
-        self.seller._load_next_eligible_item = AsyncMock(side_effect=RobloxError("HTTP 503"))
+        self.seller.inventory._load_next = AsyncMock(side_effect=RobloxError("HTTP 503"))
         with self.assertRaisesRegex(RobloxError, "503"):
             await self.seller._auto_selling()
-        self.assertEqual(self.seller._load_next_eligible_item.await_count, 3)
+        self.assertEqual(self.seller.inventory._load_next.await_count, 3)
         self.assertEqual(len(self.api.patches), 2)
 
     async def test_failed_listing_can_be_retried_at_the_end(self):
@@ -301,7 +301,7 @@ class SellingTests(unittest.IsolatedAsyncioTestCase):
         self.api.fail_instance = "b"
 
         async def choose(title, options, **_):
-            await asyncio.gather(*self.seller._listing_tasks)
+            await asyncio.gather(*self.seller.queue.tasks)
             values = [option.value for option in (options() if callable(options) else options)]
             if "retry" in values:
                 self.api.fail_instance = None
@@ -309,7 +309,7 @@ class SellingTests(unittest.IsolatedAsyncioTestCase):
             return "finish" if "finish" in values else "sell"
 
         self.seller.console.choose = choose
-        with patch("main.Display.error") as error:
+        with patch("core.display.Display.error") as error:
             self.assertTrue(await asyncio.wait_for(self.seller.console_panel.run(), 2))
         error.assert_called_once_with("Example: HTTP 403")
         self.assertEqual([body["collectibleProductId"] for _, body in self.api.patches], ["product-a", "product-b"])
@@ -317,11 +317,11 @@ class SellingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_advance_offers_a_retry(self):
         await self.load()
-        self.seller._load_next_eligible_item = AsyncMock(side_effect=[RobloxError("HTTP 503"), False])
+        self.seller.inventory._load_next = AsyncMock(side_effect=[RobloxError("HTTP 503"), False])
         self.seller.console.choose = AsyncMock(side_effect=["sell", "reload", "finish"])
         self.assertTrue(await asyncio.wait_for(self.seller.console_panel.run(), 2))
         self.assertIn("Could not load the next item", self.seller.console.choose.await_args_list[1].args[0])
-        await asyncio.gather(*self.seller._listing_tasks)
+        await asyncio.gather(*self.seller.queue.tasks)
         self.assertEqual(len(self.api.patches), 2)
 
     async def test_refresh_updates_the_price(self):
@@ -345,11 +345,11 @@ class SellingTests(unittest.IsolatedAsyncioTestCase):
             raise discord.LoginFailure("Improper token has been passed.")
 
         self.seller.console.choose = choose
-        with patch("discord_bot.Bot.start", autospec=True, side_effect=fail), patch("main.Display.error") as error:
+        with patch("discord_bot.Bot.start", autospec=True, side_effect=fail), patch("core.display.Display.error") as error:
             await asyncio.wait_for(self.seller.start(), 2)
         error.assert_called_once_with("Discord bot is off: Improper token has been passed.")
         self.assertEqual(self.seller.discord_state, "off")
-        self.assertEqual(self.seller.total_sold, 2)
+        self.assertEqual(self.seller.queue.total_sold, 2)
 
     async def test_discord_without_message_content_intent_uses_slash_commands(self):
         intents = []
@@ -410,7 +410,7 @@ class SellingTests(unittest.IsolatedAsyncioTestCase):
         first = self.seller.current
         second = Item({"id": 22, "name": "Second", "collectibleItemId": "item-b", "creatorTargetId": 5},
                       self.seller.auth)
-        self.seller._pending_items.append(second)
+        self.seller.inventory.pending.append(second)
         allow_next = asyncio.Event()
         allow_sale = asyncio.Event()
         listing_started = asyncio.Event()
@@ -442,7 +442,7 @@ class SellingTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(panel.sell_button.callback(original_click), 1)
             await asyncio.wait_for(listing_started.wait(), 1)
             self.assertIsNone(panel.item)
-            self.assertTrue(self.seller.listings[first.id].pending)
+            self.assertTrue(self.seller.queue.listings[first.id].pending)
             self.assertFalse(self.seller.seen)
 
             await panel.back_button.callback(click(panel.back_button))
@@ -453,11 +453,11 @@ class SellingTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(self.seller._advance_task, 1)
             self.assertIs(panel.item, second)
             await panel.sell_button.callback(click(panel.sell_button, custom_id=first_button))
-            self.assertNotIn(second.id, self.seller.listings)
+            self.assertNotIn(second.id, self.seller.queue.listings)
             self.assertFalse(self.api.patches)
 
             allow_sale.set()
-            await asyncio.wait_for(asyncio.gather(*self.seller._listing_tasks), 1)
+            await asyncio.wait_for(asyncio.gather(*self.seller.queue.tasks), 1)
             self.assertIn("HTTP 403", original_click.followup.send.await_args.args[0])
             self.assertFalse(self.seller.seen)
             await panel.back_button.callback(click(panel.back_button))
@@ -467,7 +467,7 @@ class SellingTests(unittest.IsolatedAsyncioTestCase):
             self.api.fail_instance = None
             await panel.sell_button.callback(click(panel.sell_button))
             self.assertIs(panel.item, second)
-            await asyncio.wait_for(asyncio.gather(*self.seller._listing_tasks), 1)
+            await asyncio.wait_for(asyncio.gather(*self.seller.queue.tasks), 1)
             self.assertEqual(self.seller.seen, {first.id})
             self.assertEqual([body["collectibleProductId"] for _, body in self.api.patches],
                              ["product-a", "product-b"])
@@ -479,8 +479,8 @@ class SellingTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(panel.item, second)
         finally:
             panel.stop()
-            tasks = [task for task in (self.seller._advance_task, self.seller._prefetch_task,
-                                       *self.seller._listing_tasks) if task]
+            tasks = [task for task in (self.seller._advance_task, self.seller.inventory.next_task,
+                                       *self.seller.queue.tasks) if task]
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -526,7 +526,7 @@ class Response:
 class ClientTests(unittest.IsolatedAsyncioTestCase):
     def auth_with_responses(self, *responses):
         session = SimpleNamespace(request=Mock(side_effect=responses))
-        with patch("core.clients.ClientSession", return_value=session):
+        with patch("core.roblox.client.ClientSession", return_value=session):
             return Auth("test")
 
     async def test_refreshes_csrf_once_and_honors_rate_limit(self):
@@ -558,8 +558,8 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         async def advance(seconds):
             clock[0] += seconds
 
-        with patch("core.clients.monotonic", side_effect=lambda: clock[0]), \
-             patch("core.clients.asyncio.sleep", side_effect=advance) as sleep:
+        with patch("core.roblox.client.monotonic", side_effect=lambda: clock[0]), \
+             patch("core.roblox.client.asyncio.sleep", side_effect=advance) as sleep:
             await auth.request("GET", f"{base}/one/resellable-instances")
             await auth.request("GET", f"{base}/one/resellers")
             sleep.assert_not_awaited()
@@ -577,8 +577,8 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             waits.append(seconds)
             clock[0] += seconds
 
-        with patch("core.clients.monotonic", side_effect=lambda: clock[0]), \
-             patch("core.clients.asyncio.sleep", side_effect=advance):
+        with patch("core.roblox.client.monotonic", side_effect=lambda: clock[0]), \
+             patch("core.roblox.client.asyncio.sleep", side_effect=advance):
             await auth.request("GET", "https://apis.roblox.com/example")
         self.assertEqual(waits, [5.25, 62.25])
 
@@ -590,7 +590,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             await auth.request("GET", "https://apis.roblox.com/example")
 
     async def test_reads_are_retried_but_listings_are_not(self):
-        with patch("core.clients.asyncio.sleep", new=AsyncMock()) as sleep:
+        with patch("core.roblox.client.asyncio.sleep", new=AsyncMock()) as sleep:
             auth = self.auth_with_responses(Response(503), TimeoutError(), Response(200))
             await auth.request("GET", "https://apis.roblox.com/example")
             self.assertEqual([call.args[0] for call in sleep.await_args_list], [2, 4])

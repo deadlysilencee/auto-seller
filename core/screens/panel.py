@@ -2,17 +2,16 @@
 import asyncio
 from functools import partial
 
-from .activity import ActivityScreen
-from .chart import JUMP, PERIODS, TextChart
-from .clients import RobloxError
-from .console import ACCENT, BOLD, BUTTON, DIM, GREEN, RED, YELLOW, Click, NumberField, Option, cells, pad
-from .constants import TITLE, VERSION
-from .settings import SettingsScreen
-from .utils import define_status
-from .visuals import Display
+from core.console import ACCENT, BOLD, BUTTON, DIM, GREEN, RED, YELLOW, Click, NumberField, Option, cells, pad
+from core.constants import TITLE, VERSION
+from core.display import Display
+from core.graphics.chart import JUMP, PERIODS, TextChart
+from core.pictures import PICTURE_HEIGHT, PICTURE_WIDTH
+from core.roblox.client import RobloxError
+from core.screens.activity import ActivityScreen
+from core.screens.settings import SettingsScreen
 
-# Picture size in console cells, and the smallest windows where it fits with the menu and messages.
-PICTURE_WIDTH, PICTURE_HEIGHT = 22, 11
+# The smallest windows where the picture fits with the menu and messages.
 PICTURE_MIN_COLUMNS, PICTURE_MIN_LINES = 78, 30
 ROOMY_LINES = 34
 CARD_WIDTH = 48
@@ -88,7 +87,7 @@ class ConsolePanel:
 
     def _status(self, item):
         """Describe what happened to the item, as a (text, style) part, or None for a new one."""
-        listing = self.seller.listings.get(item.id)
+        listing = self.seller.queue.listings.get(item.id)
         if listing is None:
             return ("  Blacklisted", YELLOW) if item.id in self.seller.blacklist else None
         color = RED if listing.error else YELLOW if listing.cancelled else ACCENT if listing.pending else GREEN
@@ -132,23 +131,23 @@ class ConsolePanel:
     def _states(self):
         """Count the items of this run by state, in the order of the progress bar, with the name and colour of each."""
         seller = self.seller
-        done = [listing for listing in seller.listings.values() if not listing.pending]
+        done = [listing for listing in seller.queue.listings.values() if not listing.pending]
         listed = sum(listing.count > 0 for listing in done)
         failed = sum(bool(listing.error) and not listing.count for listing in done)
-        left, waiting, queued = seller.left_count, seller.pending_item_count, seller.pending_listings
+        left, waiting, queued = seller.left_count, seller.inventory.pending_count, seller.queue.pending_count
         states = ((listed, "listed", GREEN), (queued, "in the queue", ACCENT), (failed, "failed", RED),
-                  (seller.item_count - left - listed - queued - failed, "skipped", SKIPPED),
+                  (seller.inventory.total - left - listed - queued - failed, "skipped", SKIPPED),
                   (left - waiting, "loaded", LOADED), (waiting, "not loaded", WAITING))
         return [state for state in states if state[0] > 0]
 
     def _progress(self, size, item):
         """Show how far the run has got: a bar with a part for each state, and what the parts mean, in the same order."""
         seller, states = self.seller, self._states()
-        place = [(f"Item {self.page + 1} of {seller.shown_total}", DIM)] if item else []
+        place = [(f"Item {self.page + 1} of {seller.inventory.shown_total}", DIM)] if item else []
         left = [(f"{seller.left_count} left", BOLD)]
         legend = [(f"{count} {name}", style) for count, name, style in states]
-        loading = [("loading inventory", YELLOW)] if seller.inventory_loading else []
-        checked = [(f"loading inventory: {seller.checked_count:,} checked", YELLOW)] if loading else []
+        loading = [("loading inventory", YELLOW)] if seller.inventory.loading else []
+        checked = [(f"loading inventory: {seller.inventory.checked_count:,} checked", YELLOW)] if loading else []
         versions = [[*place, *left, *legend, *checked], [*place, *left, *legend, *loading],
                     [*place, *legend, *loading], [*legend, *loading], legend]
         versions = [[part for entry in version for part in ((" · ", DIM), entry)][1:] for version in versions]
@@ -215,9 +214,9 @@ class ConsolePanel:
         account = f"{seller.auth.user_name} · " if seller.auth.user_name else ""
         lines = [[], [("  AutoSeller", ACCENT + BOLD), (f" v{VERSION}", DIM), *buttons],
                  [(f"  {account}Discord {seller.discord_state} · "
-                   f"Save progress {define_status(seller.save_progress)} · "
+                   f"Save progress {'on' if seller.save_progress else 'off'} · "
                    f"Undercut {seller.under_cut_amount}{percent}", DIM)]]
-        if seller.cookie_expired:
+        if seller.cookie.expired:
             lines += [[], [("  ! Roblox cookie expired. Paste a new one into Cookie in config.json and save it", YELLOW)]]
         # Loading in advance may also have to wait, but nobody notices that. Only PATCH requests list items.
         loading = seller.advancing or self._planning or self._refreshing or not seller.items
@@ -238,9 +237,9 @@ class ConsolePanel:
         seller = self.seller
         if item is not self.item:  # The page has just changed, and this menu is about to close.
             return [Option("wait", "Loading", enabled=False)]
-        listing = seller.listings.get(item.id)
-        later = [Option("stop", "Stop the queue", f"{seller.queued_count} items stay unlisted")] \
-            if seller.queued_count else []
+        listing = seller.queue.listings.get(item.id)
+        later = [Option("stop", "Stop the queue", f"{seller.queue.queued_count} items stay unlisted")] \
+            if seller.queue.queued_count else []
         later.append(Option("quit", "Exit"))
         if listing and listing.pending:
             if listing.cancelled:
@@ -277,13 +276,13 @@ class ConsolePanel:
 
     def _end_menu(self):
         seller = self.seller
-        failed = [item for item in seller.items if (entry := seller.listings.get(item.id)) and entry.error]
-        pending = seller.pending_listings
+        failed = [item for item in seller.items if (entry := seller.queue.listings.get(item.id)) and entry.error]
+        pending = seller.queue.pending_count
         options = [Option("finish", "Finish", f"waits for {pending} listings" if pending else "")]
         if failed:
             options.append(Option("retry", "Try failed listings again", f"{len(failed)} items"))
-        if seller.queued_count:
-            options.append(Option("stop", "Stop the queue", f"{seller.queued_count} items stay unlisted"))
+        if seller.queue.queued_count:
+            options.append(Option("stop", "Stop the queue", f"{seller.queue.queued_count} items stay unlisted"))
         return [*options, *self._screen_options]
 
     async def _report(self, item, listing):
@@ -300,7 +299,7 @@ class ConsolePanel:
 
     async def _confirm_exit(self):
         """Ask what to do with unfinished listings. Return "quit", or None to stay."""
-        pending = self.seller.pending_listings
+        pending = self.seller.queue.pending_count
         if not pending:
             return "quit"
         answer = await self.console.choose(f"{pending} listings are not finished", [
@@ -309,7 +308,7 @@ class ConsolePanel:
             Option("stay", "Keep working"),
         ], keys={"esc": "stay"})
         if answer == "drop":
-            self.seller.cancel_all()
+            self.seller.queue.cancel_all()
         return None if answer == "stay" else "quit"
 
     async def _sell(self, item):
@@ -330,7 +329,7 @@ class ConsolePanel:
 
     async def _sell_several(self):
         seller = self.seller
-        ahead = len(seller.items) - seller.current_index + seller.pending_item_count
+        ahead = len(seller.items) - seller.current_index + seller.inventory.pending_count
         limit = min(seller.batch_limit, ahead)
         count = await self.console.ask_number("Sell several items in a row",
                                               NumberField("How many", min(10, limit), 1, limit))
@@ -385,9 +384,9 @@ class ConsolePanel:
             await self._save_price(item)
             await self._sell_several()
         elif choice == "cancel":
-            seller.cancel_listing(item)
+            seller.queue.cancel(item)
         elif choice == "stop":
-            seller.stop_queue()
+            seller.queue.stop()
         elif choice == "refresh":
             self._refreshing = True
             try:
@@ -431,7 +430,7 @@ class ConsolePanel:
         """Return the price field, unless the price of this item can no longer change."""
         if self.item is None:
             return None
-        listing = self.seller.listings.get(self.item.id)
+        listing = self.seller.queue.listings.get(self.item.id)
         locked = listing and (listing.pending or (listing.completed and listing.count))
         return None if locked or self.item.id in self.seller.blacklist else self.field
 
@@ -505,13 +504,13 @@ class ConsolePanel:
                     self.seller.request_panel_advance()
                 elif choice == "retry":
                     for failed in self.seller.items:
-                        if (listing := self.seller.listings.get(failed.id)) and listing.error:
+                        if (listing := self.seller.queue.listings.get(failed.id)) and listing.error:
                             await self.seller.apply_action(failed, "sell", report=self._report)
                 elif choice:
                     if item:
                         await self._run_choice(item, choice)
                     else:
-                        self.seller.stop_queue()
+                        self.seller.queue.stop()
             except (ValueError, RobloxError) as error:
                 Display.error(f"{item.name}: {error}" if item else str(error))
             if choice and self.seller.control_panel:

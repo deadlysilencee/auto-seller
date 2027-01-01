@@ -1,8 +1,9 @@
+"""What Roblox tells about the inventory, items, prices and sales."""
 import asyncio
 from datetime import datetime, timedelta
 
-from .clients import Auth, RobloxError
-from .constants import ITEM_TYPES
+from core.constants import ITEM_TYPES
+from core.roblox.client import Auth, RobloxError
 
 
 async def get_user_inventory(auth: Auth):

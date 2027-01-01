@@ -1,3 +1,4 @@
+"""Requests to Roblox: the account, quotas, two-step confirmations and renewed cookies."""
 import asyncio
 import base64
 import json
@@ -8,7 +9,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from .visuals import Display
+from core.display import Display
 
 ClientSession = aiohttp.ClientSession
 COOKIE_NAME = ".ROBLOSECURITY"

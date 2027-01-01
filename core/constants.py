@@ -1,6 +1,7 @@
+"""Names, addresses and other fixed values."""
 import re
 
-VERSION = "1.11.0"
+VERSION = "1.12.0"
 
 TITLE = r"""  ___        _        _____      _ _           
  / _ \      | |      /  ___|    | | |          

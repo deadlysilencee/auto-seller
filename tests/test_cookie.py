@@ -9,11 +9,11 @@ from urllib.parse import urlsplit
 
 from aiohttp import web
 
-from core.clients import AccountError, Auth, RobloxError
+from core.config import ConfigFile
 from core.console import Option
-from core.utils import ConfigFile
+from core.roblox.client import AccountError, Auth, RobloxError
+from core.seller import AutoSeller
 from discord_bot.visuals.view import ControlPanel
-from main import AutoSeller
 from tests.test_console import FakeConsole
 
 WARNING = "_|WARNING:-DO-NOT-SHARE-THIS.--Sharing-this-will-allow-someone-to-log-in-as-you.|_"
@@ -25,7 +25,7 @@ class CookieCase(unittest.IsolatedAsyncioTestCase):
     """Talks to a local server that renews and revokes cookies the way Roblox does."""
 
     async def asyncSetUp(self):
-        settle = patch("core.console.SETTLE_SECONDS", 0)
+        settle = patch("core.console.live.SETTLE_SECONDS", 0)
         settle.start()
         self.addCleanup(settle.stop)
         self.accounts = {OLD: 42}
@@ -76,7 +76,7 @@ class CookieCase(unittest.IsolatedAsyncioTestCase):
 
     def make_seller(self, console=None):
         seller = AutoSeller({"Cookie": OLD}, set(), set(), console, config_file=ConfigFile(self.path))
-        seller.cookie_check_interval = 0.01
+        seller.cookie.check_interval = 0.01
         self.connect(seller.auth)
         return seller
 
@@ -97,7 +97,7 @@ class RenewalTests(CookieCase):
         self.path.write_text(json.dumps({"Cookie": OTHER}), encoding="utf-8")
         self.renewals[OLD] = NEW
         seller = self.make_seller()
-        with patch("main.Display.error") as error:
+        with patch("core.display.Display.error") as error:
             await seller.auth.fetch_user_info()
         self.assertEqual(seller.auth.cookie, NEW)
         self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), {"Cookie": OTHER})
@@ -169,7 +169,7 @@ class ExpiryTests(CookieCase):
         self.accounts = {NEW: 42, OTHER: 7}
         requests = [asyncio.create_task(seller.auth.request("GET", f"{ITEM_URL}/{name}")) for name in "ab"]
         async with asyncio.timeout(5):
-            while not seller.cookie_expired:
+            while not seller.cookie.expired:
                 await asyncio.sleep(0.01)
         self.assertIn("cookie expired", str(seller.console_panel.view(None)))
         for content in ('{"Cookie": "half-sav', json.dumps({"Cookie": "wrong"}), json.dumps({"Cookie": OTHER}),
@@ -179,14 +179,14 @@ class ExpiryTests(CookieCase):
             await asyncio.sleep(0.1)
         self.assertEqual(await asyncio.wait_for(asyncio.gather(*requests), 2), [{"id": 42}, {"id": 42}])
         self.assertEqual(seller.auth.cookie, NEW)
-        self.assertFalse(seller.cookie_expired)
+        self.assertFalse(seller.cookie.expired)
 
     async def test_closing_stops_the_wait(self):
         seller = self.make_seller()
         self.accounts = {}
         request = asyncio.create_task(seller.auth.fetch_user_info())
         await asyncio.sleep(0.05)
-        seller._closing = True
+        seller.closing = True
         with self.assertRaisesRegex(AccountError, "invalid or expired"):
             await asyncio.wait_for(request, 1)
 
@@ -202,14 +202,14 @@ class ExpiryTests(CookieCase):
         auth = self.connect(Auth(OLD))
         auth.find_cookie = AsyncMock(return_value=NEW)
         auth.cookie_owner = AsyncMock(side_effect=[None, RobloxError("timeout"), {"id": 42}])
-        with patch("core.clients.asyncio.sleep", new=AsyncMock()):
+        with patch("core.roblox.client.asyncio.sleep", new=AsyncMock()):
             self.assertTrue(await auth._replace_cookie(OLD))
         self.assertEqual(auth.find_cookie.await_args.args[0], {OLD})
         self.assertEqual(auth.cookie, NEW)
 
     async def test_discord_panel_shows_the_expired_cookie(self):
         seller = self.make_seller()
-        seller.done, seller._items, seller.cookie_expired = True, {}, True
+        seller.done, seller.inventory._items, seller.cookie.expired = True, {}, True
         seller.current_index = -1
         panel = ControlPanel(seller, None, SimpleNamespace(author=None))
         panel.index = 0

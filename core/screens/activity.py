@@ -2,10 +2,10 @@
 import textwrap
 from datetime import datetime
 
-from .clients import RobloxError
-from .console import ACCENT, BOLD, DIM, EVENT_MARKS, GREEN, RED, YELLOW, clean, pad
-from .detection import get_recent_sales
-from .setup import page
+from core.console import ACCENT, BOLD, DIM, EVENT_MARKS, GREEN, RED, YELLOW, clean, pad
+from core.roblox.catalog import get_recent_sales
+from core.roblox.client import RobloxError
+from core.screens.setup import page
 
 TABS = (("1", "1 Messages"), ("2", "2 Listings"), ("3", "3 Sales on Roblox"))
 SALES_SHOWN = 100
@@ -49,13 +49,13 @@ class ActivityScreen:
 
         def lines(width):
             rows = []
-            for asset_id, listing in reversed(seller.listings.items()):
-                item = seller.get_item(asset_id)
+            for asset_id, listing in reversed(seller.queue.listings.items()):
+                item = seller.inventory.get(asset_id)
                 color = RED if listing.error else YELLOW if listing.cancelled else ACCENT if listing.pending else GREEN
                 rows.append(_row((item.name, BOLD, 34), (f"{item.display_value(item.price_to_sell):>11} Robux  ", "", 19),
                                  (listing.summary, color, max(20, width - 53))))
             return rows or [[("No listings in this run", DIM)]]
-        return f"Listings of this run · {seller.total_sold} copies listed", lines
+        return f"Listings of this run · {seller.queue.total_sold} copies listed", lines
 
     async def _sales(self):
         try:

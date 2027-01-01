@@ -7,9 +7,9 @@ from datetime import timedelta
 from time import monotonic
 from unittest.mock import AsyncMock, patch
 
-from core.clients import AccountError, Auth, RobloxError
-from core.console_panel import LOADED, SKIPPED, WAITING, ConsolePanel
-from core.instances import Item
+from core.roblox.client import AccountError, Auth, RobloxError
+from core.roblox.item import Item
+from core.screens.panel import LOADED, SKIPPED, WAITING, ConsolePanel
 from tests.test_selling import Market, SellerCase
 
 CDN = "https://tr.rbxcdn.com/picture.png"
@@ -35,19 +35,19 @@ class AheadTests(SellerCase):
 
     async def test_next_items_are_ready_before_the_user_gets_there(self):
         seller = await self.load_many()
-        seller.load_ahead()
-        await seller._ahead_task
-        self.assertEqual(len(seller.items), 1 + seller.items_ahead)
+        seller.inventory.load_ahead()
+        await seller.inventory.ahead_task
+        self.assertEqual(len(seller.items), 1 + seller.inventory.items_ahead)
         self.market.calls.clear()
         self.market.pause.clear()  # Roblox is slow to list, which must not hold up the user.
         for number in range(1, 6):
             self.assertEqual(seller.current.id, number)
             await seller.apply_action(seller.current, "sell", report=self.report)
             await seller._advance_task
-        self.assertEqual((seller.current.id, seller.pending_listings), (6, 5))
+        self.assertEqual((seller.current.id, seller.queue.pending_count), (6, 5))
         self.assertFalse(self.requests_for(6))
-        await seller._ahead_task
-        self.assertEqual(len(seller.items), 6 + seller.items_ahead)
+        await seller.inventory.ahead_task
+        self.assertEqual(len(seller.items), 6 + seller.inventory.items_ahead)
         self.market.pause.set()
         await self.settle()
         self.assertEqual(self.market.changes, [(f"{number}a", 199) for number in range(1, 6)])
@@ -61,8 +61,8 @@ class AheadTests(SellerCase):
                 raise failures.pop()
             return await request(method, url, **options)
         seller.auth.request = failing
-        seller.load_ahead()
-        await seller._ahead_task
+        seller.inventory.load_ahead()
+        await seller.inventory.ahead_task
         self.assertEqual(len(seller.items), 1)
         await seller.apply_action(seller.current, "skip", report=self.report)
         await seller._advance_task
@@ -82,14 +82,14 @@ class AheadTests(SellerCase):
                 await first_loaded.wait()
             return await request(method, url, **options)
         seller.auth.request = slow
-        seller.load_ahead()
+        seller.inventory.load_ahead()
         for _ in range(20):
             await asyncio.sleep(0)
         self.assertEqual((running, len(seller.items)), ({2, 3, 4, 5}, 1))
         first_loaded.set()
-        await seller._ahead_task
+        await seller.inventory.ahead_task
         self.assertEqual([item.id for item in seller.items], [1, 2, 4, 5, 6, 7, 8])
-        self.assertFalse(seller._item_tasks)
+        self.assertFalse(seller.inventory._item_tasks)
         self.assertEqual(self.requests_for(5).count("resellable-instances"), 1)
 
     async def test_old_failure_of_a_later_item_is_not_shown(self):
@@ -101,8 +101,8 @@ class AheadTests(SellerCase):
                 raise error
             return await request(method, url, **options)
         seller.auth.request = failing
-        seller.load_ahead()
-        await seller._ahead_task
+        seller.inventory.load_ahead()
+        await seller.inventory.ahead_task
         self.assertFalse(failures)
         for number in (2, 3):
             await seller.apply_action(seller.current, "skip", report=self.report)
@@ -117,20 +117,20 @@ class AheadTests(SellerCase):
             await go_on.wait()
             item.picture = [[("#", "")]]
         images = AsyncMock(return_value=dict.fromkeys(range(1, 61), CDN))
-        with patch("main.get_assets_thumbnails", new=images), patch("main.AutoSeller._load_picture", new=draw):
+        with patch("core.inventory.get_assets_thumbnails", new=images), patch("core.pictures.PictureLoader._load_picture", new=draw):
             seller = await self.load_many()
             self.assertEqual(seller.current.picture, [])
-            await seller._load_position(20)
+            await seller.inventory.load_position(20)
             self.assertEqual(drawn, [1, 2, 3])
             seller.current_index = 10
             go_on.set()
-            while seller._picture_tasks:
+            while seller.pictures.tasks:
                 await asyncio.sleep(0)
             # Prices are known for 21 items only, but pictures do not have to wait for them.
             self.assertEqual(drawn, [1, 2, 3, *range(11, 52)])
             seller.current_index = 11
-            seller.load_pictures()
-            while seller._picture_tasks:
+            seller.pictures.load()
+            while seller.pictures.tasks:
                 await asyncio.sleep(0)
             self.assertEqual(drawn[-1], 52)
             self.assertEqual(len(drawn), len(set(drawn)))
@@ -141,7 +141,7 @@ class AheadTests(SellerCase):
 
         async def send(*_):
             await sent.wait()
-        seller.sale_webhook, seller.send_sale_webhook = True, AsyncMock(side_effect=send)
+        seller.sale_webhook, seller.queue.send_sale_webhook = True, AsyncMock(side_effect=send)
         for _ in range(2):
             await seller.apply_action(seller.current, "sell", report=self.report)
             await seller._advance_task
@@ -150,7 +150,7 @@ class AheadTests(SellerCase):
                 await asyncio.sleep(0)
         sent.set()
         await self.settle()
-        self.assertEqual(seller.send_sale_webhook.await_count, 2)
+        self.assertEqual(seller.queue.send_sale_webhook.await_count, 2)
 
     async def test_copies_are_checked_again_only_when_that_matters(self):
         for name, keep_copy, lifetime, expected in (("fresh", 0, 5, 1), ("old", 0, 0, 2), ("one to keep", 1, 5, 2)):
@@ -176,10 +176,10 @@ class AheadTests(SellerCase):
 
     async def test_presence_is_updated_once_for_each_item(self):
         seller = await self.load_many(count=2)
-        seller.rich_presence = AsyncMock()
-        await asyncio.gather(*(seller._update_presence() for _ in range(3)))
-        self.assertEqual(seller.rich_presence.update.await_count, 1)
-        self.assertEqual(seller.rich_presence.update.await_args.kwargs["state"], "Item 1 of 2")
+        seller.presence.client = AsyncMock()
+        await asyncio.gather(*(seller.presence.update() for _ in range(3)))
+        self.assertEqual(seller.presence.client.update.await_count, 1)
+        self.assertEqual(seller.presence.client.update.await_args.kwargs["state"], "Item 1 of 2")
 
 
 class InventoryTests(SellerCase):
@@ -188,7 +188,7 @@ class InventoryTests(SellerCase):
     def make(self, **options):
         seller = super().make(**options)
         seller.sort_items_by = "price"
-        seller.inventory_retries = 0, 0
+        seller.inventory.retries = 0, 0
         return seller
 
     async def load_pages(self, numbers, page_size, *errors):
@@ -203,28 +203,28 @@ class InventoryTests(SellerCase):
 
     async def test_first_item_opens_before_the_rest_is_found(self):
         seller = await self.load_pages(range(1, 251), 100)
-        self.assertEqual((seller.current.id, seller.item_count, seller.checked_count), (1, 100, 100))
-        self.assertEqual((seller.shown_total, seller.inventory_loading), ("100+", True))
+        self.assertEqual((seller.current.id, seller.inventory.total, seller.inventory.checked_count), (1, 100, 100))
+        self.assertEqual((seller.inventory.shown_total, seller.inventory.loading), ("100+", True))
         line = text(seller.console_panel._progress(self.console.dimensions, seller.current))
         self.assertRegex(line, r"━··· +Item 1 of 100\+ · 100 left · 1 loaded · 99 not loaded · loading inventory: 100 checked$")
         self.market.pause.clear()
         await seller.apply_action(seller.current, "sell", report=self.report)
         await seller._advance_task
-        await seller._ahead_task
+        await seller.inventory.ahead_task
         line = text(seller.console_panel._progress(self.console.dimensions, seller.current))
         self.assertIn("99 left · 1 in the queue · 41 loaded · 58 not loaded · loading inventory", line)
         self.market.next_pages.set()
-        await seller._inventory_task
-        self.assertEqual((seller.shown_total, seller.checked_count, self.details()), ("250", 250, 3))
+        await seller.inventory.search_task
+        self.assertEqual((seller.inventory.shown_total, seller.inventory.checked_count, self.details()), ("250", 250, 3))
         line = text(seller.console_panel._progress(self.console.dimensions, seller.current))
         self.assertNotRegex(line, "···|loading inventory")
 
     async def test_small_pages_are_checked_together(self):
         seller = await self.load_pages(range(1, 251), 30)
-        self.assertEqual(seller.item_count, 30)
+        self.assertEqual(seller.inventory.total, 30)
         self.market.next_pages.set()
-        await seller._inventory_task
-        self.assertEqual((seller.item_count, self.details()), (250, 4))
+        await seller.inventory.search_task
+        self.assertEqual((seller.inventory.total, self.details()), (250, 4))
 
     async def test_user_who_is_faster_than_the_inventory_waits_for_it(self):
         seller = await self.load_pages((1, 2), 1)
@@ -247,22 +247,22 @@ class InventoryTests(SellerCase):
             if "/item-6/" in url:
                 await go_on.wait()
             return await request(method, url, **options)
-        seller.auth.request, seller.items_at_once = slow, 1
-        seller.load_ahead()
+        seller.auth.request, seller.inventory.items_at_once = slow, 1
+        seller.inventory.load_ahead()
         await asyncio.sleep(0.01)
         self.market.next_pages.set()
-        await seller._inventory_task
-        self.assertEqual([item.id for item in seller._pending_items], [6, 1, 2, 7])
+        await seller.inventory.search_task
+        self.assertEqual([item.id for item in seller.inventory.pending], [6, 1, 2, 7])
         go_on.set()
-        await seller._ahead_task
+        await seller.inventory.ahead_task
         self.assertEqual([item.id for item in seller.items], [5, 6, 1, 2, 7])
 
     async def test_failed_page_is_tried_again_without_repeating_items(self):
         seller = await self.load_pages(range(1, 6), 2, RobloxError("HTTP 503"), RobloxError("HTTP 500"))
         self.market.next_pages.set()
-        await seller._inventory_task
-        self.assertEqual((seller.item_count, seller.checked_count), (5, 5))
-        await seller._load_position(9)
+        await seller.inventory.search_task
+        self.assertEqual((seller.inventory.total, seller.inventory.checked_count), (5, 5))
+        await seller.inventory.load_position(9)
         self.assertEqual([item.id for item in seller.items], [1, 2, 3, 4, 5])
 
     async def test_selling_goes_on_when_the_rest_cannot_be_loaded(self):
@@ -270,25 +270,25 @@ class InventoryTests(SellerCase):
             with self.subTest(errors[0]), self.assertLogs(level="ERROR") if left == 4 and "data" in str(errors[0]) else nullcontext():
                 seller = await self.load_pages(range(1, 6), 2, *errors)
                 self.market.next_pages.set()
-                await seller._inventory_task
-                self.assertEqual((len(self.market.inventory_errors), seller.shown_total), (left, "2"))
-                self.assertFalse(await seller._load_position(2))
+                await seller.inventory.search_task
+                self.assertEqual((len(self.market.inventory_errors), seller.inventory.shown_total), (left, "2"))
+                self.assertFalse(await seller.inventory.load_position(2))
 
     async def test_error_before_the_first_item_is_raised(self):
         seller = self.make(market=Market(count=1))
         seller.auth.request = AsyncMock(side_effect=RobloxError("HTTP 503"))
         self.addAsyncCleanup(seller.auth.close_session)
         with self.assertRaisesRegex(RobloxError, "503"):
-            await seller._load_items()
-        self.assertEqual((seller.inventory_loading, seller.auth.request.await_count), (False, 1))
+            await seller.inventory.open()
+        self.assertEqual((seller.inventory.loading, seller.auth.request.await_count), (False, 1))
 
     async def test_inventory_leaves_requests_for_prices(self):
-        with patch("main.AutoSeller.batches_a_minute", 1):
+        with patch("core.inventory.Inventory.batches_a_minute", 1):
             seller = await self.load_pages(range(1, 301), 100)
             self.market.next_pages.set()
             await asyncio.sleep(0.05)
             self.assertEqual(self.details(), 1)
-            seller._pending_items.clear()  # Now the user has to wait for the inventory.
+            seller.inventory.pending.clear()  # Now the user has to wait for the inventory.
             async with asyncio.timeout(3):
                 while self.details() == 1:
                     await asyncio.sleep(0.05)
@@ -296,10 +296,10 @@ class InventoryTests(SellerCase):
     async def test_prices_are_updated_in_the_order_of_the_items(self):
         seller = self.make()
         self.addAsyncCleanup(seller.auth.close_session)
-        seller.price_book.remember({"id": number, "lowestResalePrice": number * 10} for number in (5, 6, 1, 2))
-        seller.price_book.arrange([1, 9, 2, 5])
-        self.assertEqual(list(seller.price_book._offers), [1, 2, 5, 6])
-        self.assertEqual(seller.price_book._offers[5][0], 50)
+        seller.inventory.price_book.remember({"id": number, "lowestResalePrice": number * 10} for number in (5, 6, 1, 2))
+        seller.inventory.price_book.arrange([1, 9, 2, 5])
+        self.assertEqual(list(seller.inventory.price_book._offers), [1, 2, 5, 6])
+        self.assertEqual(seller.inventory.price_book._offers[5][0], 50)
 
 
 class ProgressTests(SellerCase):
@@ -320,7 +320,7 @@ class ProgressTests(SellerCase):
                 self.market.pause.clear()
             await seller.apply_action(seller.current, action, report=self.report)
             await seller._advance_task
-        seller.listings[4].pending, seller.listings[4].error = False, "HTTP 500"
+        seller.queue.listings[4].pending, seller.queue.listings[4].error = False, "HTTP 500"
         lengths, line = self.bar(160)
         self.assertEqual(lengths, [5, 5, 5, 5, 5, 15])
         self.assertTrue(line.endswith(
@@ -337,12 +337,12 @@ class ProgressTests(SellerCase):
 
     async def test_more_items_make_the_parts_narrower_and_not_the_bar_longer(self):
         seller = await self.load(market=Market(count=60))
-        seller.load_ahead()
-        await seller._ahead_task
+        seller.inventory.load_ahead()
+        await seller.inventory.ahead_task
         self.assertEqual((self.bar(160)[0], self.styles()), ([28, 12], [LOADED, WAITING]))
-        seller._pending_items.extend([seller.items[-1]] * 1000)
+        seller.inventory.pending.extend([seller.items[-1]] * 1000)
         self.assertEqual(self.bar(160)[0], [1, 39])
-        seller.inventory_loading = True
+        seller.inventory.loading = True
         lengths, line = self.bar(160)
         self.assertEqual((sum(lengths), line.count("·", 0, 42)), (37, 3))
 
@@ -367,15 +367,15 @@ class ProgressTests(SellerCase):
         market = Market(count=3)
         market.copies[2] = []
         seller = await self.load(market=market)
-        self.assertEqual((seller.item_count, seller.left_count), (3, 3))
-        await seller._load_position(1)
-        self.assertEqual((seller.item_count, seller.left_count), (2, 2))
+        self.assertEqual((seller.inventory.total, seller.left_count), (3, 3))
+        await seller.inventory.load_position(1)
+        self.assertEqual((seller.inventory.total, seller.left_count), (2, 2))
 
 
 class OwnOfferTests(SellerCase):
     def setUp(self):
         super().setUp()
-        delay = patch("main.PLACE_DELAY", 0)
+        delay = patch("core.seller.PLACE_DELAY", 0)
         delay.start()
         self.addCleanup(delay.stop)
 
@@ -417,7 +417,7 @@ class OwnOfferTests(SellerCase):
     async def test_place_is_looked_up_only_for_own_offers_and_not_repeated(self):
         seller = await self.load_listed(950, lowest=950)
         first = seller.current
-        await seller._load_position(1)
+        await seller.inventory.load_position(1)
         await self.look_up(seller.items[1])
         self.assertEqual((self.resellers(), seller.items[1].describe_own_offer()), (0, None))
         seller.look_up_place(first)
@@ -445,7 +445,7 @@ class OwnOfferTests(SellerCase):
         card = [text(line) for line in seller.console_panel._card(seller.current)]
         self.assertIn(" UGC Limited  by ", card[1])
         self.assertIn(" Your lot  950 · lowest price", card)
-        await seller._load_position(1)
+        await seller.inventory.load_position(1)
         self.assertIn("not on sale", text(seller.console_panel._card(seller.items[1])[-1]))
 
     def test_kind_follows_the_restrictions(self):

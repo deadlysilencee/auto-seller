@@ -7,12 +7,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
 
-from core.authenticator import Authenticator
-from core.clients import AccountError, RobloxError
+from core.config import ConfigFile
 from core.console import ConsoleExit, TextField
-from core.setup import check_cookie, check_key, clean_cookie
-from core.utils import ConfigFile
-from main import ROOT, AutoSeller
+from core.roblox.authenticator import Authenticator
+from core.roblox.client import AccountError, RobloxError
+from core.screens.setup import check_cookie, check_key, clean_cookie
+from core.seller import AutoSeller
+from main import ROOT
 from tests.test_console import FakeConsole
 from tests.test_marketplace import SECRET
 from tests.test_selling import Market
@@ -53,11 +54,11 @@ class AccountMarket(Market):
 
 class SetupCase(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        settle = patch("core.console.SETTLE_SECONDS", 0)
+        settle = patch("core.console.live.SETTLE_SECONDS", 0)
         settle.start()
         self.addCleanup(settle.stop)
         # Tests must not show up in the Discord client of whoever runs them.
-        presence = patch("main.AioPresence", side_effect=OSError)
+        presence = patch("core.presence.AioPresence", side_effect=OSError)
         presence.start()
         self.addCleanup(presence.stop)
         folder = TemporaryDirectory()
@@ -161,7 +162,7 @@ class FirstStartTests(SetupCase):
     async def test_broken_setting_opens_the_settings(self):
         config = {**READY, "Webhook": {"OnSale": {"Enabled": True, "Url": "https://example.com"}}}
         self.make("enter", *["down"] * 13, "enter", "enter", "esc", "enter", "up", "enter", config=config)
-        with patch("core.main_tools.config_loader.is_webhook_exists", AsyncMock(return_value=False)):
+        with patch("core.config.is_webhook_exists", AsyncMock(return_value=False)):
             await self.run_program()
         self.assertIn("Could not verify the OnSale", self.screen)
         self.assertEqual(self.saved["Webhook"]["OnSale"], {"Enabled": False, "Url": "https://example.com"})
@@ -180,7 +181,7 @@ class SettingsTests(SetupCase):
     async def load(self, *events, config=READY):
         seller = self.make(*events, config=config)
         await seller.auth.fetch_user_info()
-        await seller._load_items()
+        await seller.inventory.open()
         return seller
 
     async def open(self, name="settings"):
@@ -199,8 +200,8 @@ class SettingsTests(SetupCase):
 
     async def test_new_undercut_changes_suggested_prices_but_not_typed_ones(self):
         seller = await self.load(*["down"] * 3, "enter", "down", "enter", "esc")
-        seller.load_ahead()
-        await seller._ahead_task
+        seller.inventory.load_ahead()
+        await seller.inventory.ahead_task
         first, second, *_ = seller.items
         self.assertEqual((first.price_to_sell, second.price_to_sell), (100, 100))
         second.price_to_sell = 150
@@ -238,7 +239,7 @@ class SettingsTests(SetupCase):
         for known in (False, True):
             with self.subTest(known=known):
                 await self.load(*["down"] * 13, "enter", self.paste(WEBHOOK), "enter", "esc")
-                with patch("core.settings.is_webhook_exists", AsyncMock(return_value=known)):
+                with patch("core.screens.settings.is_webhook_exists", AsyncMock(return_value=known)):
                     await self.open()
                 self.assertEqual(self.saved.get("Webhook"), {"OnSale": {"Url": WEBHOOK, "Enabled": True}} if known else None)
                 self.assertNotIn(WEBHOOK, self.screen)
@@ -247,7 +248,7 @@ class SettingsTests(SetupCase):
         token = "t" * 60
         await self.load(*["down"] * 11, "enter", self.paste(token), "enter", self.paste(token), "enter",
                         "4", "2", ",", "7", "enter", "esc", "down", "enter")
-        with patch("core.setup.find_bot", AsyncMock(side_effect=[None, "Seller bot"])):
+        with patch("core.screens.setup.find_bot", AsyncMock(side_effect=[None, "Seller bot"])):
             await self.open()
         self.assertEqual(self.saved["Discord_Bot"], {"Token": token, "Enabled": True, "Prefix": "!", "Owner_IDs": [42, 7]})
         self.assertIn("Discord rejected this token", self.screen)
@@ -281,7 +282,7 @@ class SettingsTests(SetupCase):
             self.market.pause.set()
             return "enter"
         async def switch_off():
-            while not self.seller.listings:
+            while not self.seller.queue.listings:
                 await asyncio.sleep(0.01)
             self.console.terminal.events += ["s", "down", "down", "enter", "up", "enter", "esc", "enter", release]
         self.make(config={**READY, "Auto_Sell": {"Ask_Before_Sell": False}})

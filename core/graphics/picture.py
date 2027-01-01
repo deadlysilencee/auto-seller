@@ -276,8 +276,8 @@ def render(data, columns, lines, graphics=None, blocks=BLOCKS):
 
 
 WORKER = f"""import pickle, sys
-sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})
-from core.picture import render
+sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})
+from core.graphics.picture import render
 data, sizes, options = pickle.load(sys.stdin.buffer)
 sys.stdout.buffer.write(pickle.dumps(render(data, *sizes, **options)))"""
 
