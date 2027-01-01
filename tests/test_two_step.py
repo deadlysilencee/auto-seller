@@ -38,7 +38,7 @@ class ConfirmationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.calls = []
         self.challenge_type = "twostepverification"
-        self.next_challenge = ""
+        self.next_challenge, self.next_details = "", ""
         self.accept = True
         self.reject_code = False
         self.details = [{"challengeId": "inner", "actionType": "Generic"}]  # The last one repeats.
@@ -65,7 +65,7 @@ class ConfirmationTests(unittest.IsolatedAsyncioTestCase):
                 return Response(400, {"errors": [{"message": "Invalid code"}]})
             return Response(200, {"verificationToken": "token"})
         if url == "https://apis.roblox.com/challenge/v1/continue":
-            return Response(200, {"challengeId": "outer", "challengeType": self.next_challenge})
+            return Response(200, {"challengeId": "outer", "challengeType": self.next_challenge, "challengeMetadata": self.next_details})
         raise AssertionError(url)
 
     @staticmethod
@@ -134,6 +134,26 @@ class ConfirmationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(AccountError, "captcha.*Open the item on Roblox"):
             await self.auth.request("PATCH", LISTING_URL)
         self.assertEqual(self.steps(), ["resale"])
+
+    async def test_refusal_is_accepted_and_explained(self):
+        self.challenge_type = "denied"
+        for details, shown in (({"bodyTranslationKey": "Denied.AutomatedTampering.Body"}, r"\(denied, Denied\.AutomatedTampering\.Body\)"),
+                               ({"bodyTranslationKey": "<b>some text"}, r"\(denied\)"), ({"challengeId": "secret"}, r"\(denied\)"),
+                               (["secret"], r"\(denied\)")):
+            with self.subTest(details):
+                self.calls.clear()
+                self.details = [details]
+                with self.assertRaisesRegex(AccountError, f"refused the action {shown}.*no way to confirm") as caught:
+                    await self.auth.request("PATCH", LISTING_URL)
+                self.assertNotRegex(str(caught.exception), "secret|prompts")
+                self.assertEqual(self.steps(), ["resale"])  # It is not tried again.
+
+    async def test_refusal_after_the_code_is_explained(self):
+        self.next_challenge = "blocksession"
+        self.next_details = json.dumps({"bodyTranslationKey": "Denied.AutomatedTampering.Body"})
+        with self.assertRaisesRegex(AccountError, r"refused the action \(blocksession, Denied\.AutomatedTampering\.Body\)"):
+            await self.auth.request("PATCH", LISTING_URL)
+        self.assertEqual(self.steps(), ["resale", "verify", "continue"])
 
     async def test_further_check_after_the_code_is_left_to_the_user(self):
         self.next_challenge = "captcha"

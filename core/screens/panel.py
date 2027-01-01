@@ -134,10 +134,9 @@ class ConsolePanel:
         Items the user skips or blacklists are not part of the bar, even if listing them failed before.
         """
         seller = self.seller
-        done = {item_id: listing for item_id, listing in seller.queue.listings.items() if not listing.pending}
-        listed = sum(listing.count > 0 for listing in done.values())
-        failed = sum(bool(listing.error) and not listing.count and item_id not in seller.blacklist
-                     and item_id not in seller.seen for item_id, listing in done.items())
+        listed = sum(listing.count > 0 and not listing.pending and not listing.error
+                     for listing in seller.queue.listings.values())
+        failed = len(seller.failed_items)
         left, waiting, queued = seller.left_count, seller.inventory.pending_count, seller.queue.pending_count
         states = ((listed, "listed", GREEN), (queued, "in the queue", ACCENT), (failed, "failed", RED),
                   (left - waiting, "loaded", LOADED), (waiting, "not loaded", WAITING))
@@ -281,11 +280,11 @@ class ConsolePanel:
 
     def _end_menu(self):
         seller = self.seller
-        failed = [item for item in seller.items if (entry := seller.queue.listings.get(item.id)) and entry.error]
-        pending = seller.queue.pending_count
-        options = [Option("finish", "Finish", f"waits for {pending} listings" if pending else "")]
+        failed, pending = len(seller.failed_items), seller.queue.pending_count
+        options = [Option("finish", "Finish", f"waits for {pending} listings" if pending else
+                          "failed items come back next time" if failed else "")]
         if failed:
-            options.append(Option("retry", "Try failed listings again", f"{len(failed)} items"))
+            options.append(Option("retry", "Try failed listings again", f"{failed} items"))
         if seller.queue.queued_count:
             options.append(Option("stop", "Stop the queue", f"{seller.queue.queued_count} items stay unlisted"))
         return [*options, *self._screen_options]
@@ -508,9 +507,8 @@ class ConsolePanel:
                 elif choice == "reload":
                     self.seller.request_panel_advance()
                 elif choice == "retry":
-                    for failed in self.seller.items:
-                        if (listing := self.seller.queue.listings.get(failed.id)) and listing.error:
-                            await self.seller.apply_action(failed, "sell", report=self._report)
+                    for failed in self.seller.failed_items:
+                        await self.seller.apply_action(failed, "sell", report=self._report)
                 elif choice:
                     if item:
                         await self._run_choice(item, choice)

@@ -366,6 +366,54 @@ class ConsoleSellingTests(SellerCase):
         await self.start()
         self.assertEqual(self.market.changes, [("1a", 100)])
 
+    async def finish_with_a_refusal(self, *answers):
+        """Sell three items, press Finish while they are queued, and let Roblox refuse the second one."""
+        self.make(market=Market(count=3))
+        self.market.pause.clear()
+        self.market.errors[2] = AccountError("Refused")
+        shown, answers = [], iter(answers)
+
+        async def choose(title, options, **_):
+            if "want to do" in title:
+                return "sell"
+            options = {option.value: option.hint for option in (options() if callable(options) else options)}
+            shown.append((title, options))
+            self.market.pause.set()
+            if (answer := next(answers)) == "retry":
+                self.market.errors.clear()
+            self.assertIn(answer, options)
+            return answer
+        self.console.choose = choose
+        await self.start()
+        return shown
+
+    async def test_listings_that_fail_after_finish_can_be_tried_again(self):
+        shown = await self.finish_with_a_refusal("finish", "retry", "finish", "keep")
+        self.assertEqual([title for title, _ in shown], [
+            *["No items left"] * 3, "All items are done. Show the processed ones again next time?"])
+        self.assertEqual(shown[0][1]["finish"], "waits for 3 listings")
+        self.assertEqual((shown[1][1]["retry"], shown[1][1]["finish"]), ("2 items", "failed items come back next time"))
+        self.assertEqual([copy for copy, _ in self.market.changes], ["1a", "2a", "3a"])
+        self.assertEqual(self.seller.seen, {1, 2, 3})
+
+    async def test_unlisted_items_are_not_called_done_and_come_back(self):
+        shown = await self.finish_with_a_refusal("finish", "finish", "keep")
+        self.assertRegex(shown[-1][0], "^2 items were not listed and come back next time")
+        self.assertEqual(self.seller.seen, {1})
+        bar = "".join(part for part, *_ in self.seller.console_panel._progress(self.console.dimensions, None))
+        self.assertTrue(bar.endswith("0 left · 1 listed · 2 failed"), bar)
+
+    async def test_partly_listed_item_counts_as_failed(self):
+        seller = await self.load()
+        await seller.apply_action(seller.current, "sell", report=self.report)
+        await self.settle()
+        seller.queue.listings[1].error = "HTTP 403"
+        seller.seen.clear()
+        bar = "".join(part for part, *_ in seller.console_panel._progress(self.console.dimensions, None))
+        self.assertRegex(bar, "left · 1 failed")
+        self.assertNotIn("listed", bar)
+        self.assertEqual(seller.failed_items, [seller.items[0]])
+
     async def test_ctrl_c_finishes_the_current_copy_in_both_modes(self):
         for auto in (False, True):
             with self.subTest(auto=auto):

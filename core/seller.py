@@ -86,6 +86,13 @@ class AutoSeller(ConfigLoader):
         return len(self.inventory.pending) + sum(item.id not in self.queue.listings for item in ahead)
 
     @property
+    def failed_items(self):
+        """Items that could not be listed, or only in part. Those the user has skipped or blacklisted since are left out."""
+        listings = self.queue.listings
+        return [item for item in self.items if item.id in listings and listings[item.id].error
+                and not listings[item.id].pending and item.id not in self.blacklist and item.id not in self.seen]
+
+    @property
     def advancing(self):
         return self._advance_pending
 
@@ -381,9 +388,13 @@ class AutoSeller(ConfigLoader):
             await self._auto_selling()
         else:
             self.inventory.load_ahead()
-            finished = await self.console_panel.run()
-            with self.console.busy(lambda: f"Finishing listings: {self.queue.pending_count} left"):
-                await asyncio.gather(*self.queue.tasks)
+            while True:
+                finished, failed = await self.console_panel.run(), len(self.failed_items)
+                with self.console.busy(lambda: f"Finishing listings: {self.queue.pending_count} left"):
+                    await asyncio.gather(*self.queue.tasks)
+                # If more listings failed meanwhile, show the menu again, where they can be tried once more.
+                if not finished or len(self.failed_items) <= failed:
+                    break
         Display.success(f"Listed {self.queue.total_sold} copies")
         if not finished:
             return
@@ -413,7 +424,10 @@ class AutoSeller(ConfigLoader):
                 Display.error(f"{item.name}: {error}")
 
     async def _ask_reset(self):
-        if await self.console.choose("All items are done. Show the processed ones again next time?", [
+        failed = len(self.failed_items)
+        state = f"{failed} items were not listed and come back next time. Show the processed ones again too?" \
+            if failed else "All items are done. Show the processed ones again next time?"
+        if await self.console.choose(state, [
             Option("keep", "No, keep my progress"), Option("reset", "Yes, reset saved progress"),
         ]) == "reset":
             self.seen.clear()

@@ -3,6 +3,7 @@ import asyncio
 import base64
 import json
 import logging
+import re
 from math import isfinite
 from time import monotonic
 from urllib.parse import urlsplit
@@ -18,6 +19,8 @@ USER_URL = "https://users.roblox.com/v1/users/authenticated"
 RENEW_URL = "https://auth.roblox.com/v1/logoutfromallsessionsandreauthenticate"
 # The API describes two-step methods as numbers, and Roblox's own pages use names.
 TWO_STEP_METHODS = ("email", "sms", "authenticator", "recoverycode", "securitykey", "crossdevice", "password", "passkey")
+# Challenges that only say no. AutoSeller accepts that and does not try to get around it.
+REFUSALS = ("denied", "blocksession")
 logger = logging.getLogger(__name__)
 
 
@@ -29,23 +32,41 @@ class AccountError(RobloxError):
     """The account needs attention, so the next request would fail the same way."""
 
 
-def read_challenge(encoded):
-    """Return what a two-step answer needs from the details Roblox sends. ValueError says what is wrong with them."""
+def read_details(encoded):
+    """Decode what Roblox sends about a challenge. ValueError says what is wrong with it."""
     encoded = (encoded or "").strip()
     if not encoded:
         raise ValueError("it has no details")
     try:
         # Accept both alphabets, and base64 without the padding at the end.
         standard = encoded.replace("-", "+").replace("_", "/").rstrip("=")
-        details = json.loads(encoded if encoded.startswith("{") else
+        return json.loads(encoded if encoded.startswith("{") else
                              base64.b64decode(standard + "=" * (-len(standard) % 4), validate=True))
     except ValueError as error:
         raise ValueError("its details have an unknown format") from error
+
+
+def read_challenge(encoded):
+    """Return what a two-step answer needs from the details. ValueError says what is wrong with them."""
+    details = read_details(encoded)
     if not isinstance(details, dict) or not details.get("challengeId"):
         # The names help to find the reason. The values may be secret.
         names = ", ".join(sorted(details)) if isinstance(details, dict) else ""
         raise ValueError(f"it has no challengeId, only {names or 'empty details'}")
     return {"challengeId": details["challengeId"], "actionType": details.get("actionType") or "Generic"}
+
+
+def describe_refusal(challenge_type, encoded):
+    """Explain a refusal. Unlike other challenges, it asks for nothing the user or AutoSeller could confirm."""
+    try:
+        details = read_details(encoded)
+        reason = details.get("bodyTranslationKey") if isinstance(details, dict) else None
+    except ValueError:
+        reason = None
+    # Only a plain name like Denied.Something.Body is shown.
+    reason = f", {reason}" if isinstance(reason, str) and re.fullmatch(r"[\w.]{1,80}", reason) else ""
+    return (f"Roblox refused the action ({challenge_type}{reason}) and offers no way to confirm it, so AutoSeller stopped. "
+            "Check on the Roblox website whether your account can list items, and try again later")
 
 
 class Auth:
@@ -122,6 +143,8 @@ class Auth:
             except (RobloxError, KeyError, TypeError) as error:
                 raise AccountError(f"Could not confirm the action with the authenticator code: {error}. Check the "
                                    "setup key and that this computer's clock is correct.") from error
+        if following and following.get("challengeType") in REFUSALS:
+            raise AccountError(describe_refusal(following["challengeType"], following.get("challengeMetadata")))
         if following and following.get("challengeType"):
             raise AccountError(f"Roblox asked for another check ({following['challengeType']}) after the "
                                "authenticator code. Complete it on Roblox.")
@@ -281,6 +304,8 @@ class Auth:
                 raise AccountError("Roblox allows this action only on accounts with an authenticator app. It is not "
                                    "asking for a code yet. Turn on Authenticator App in the Roblox security settings, "
                                    "then enter its setup key in the AutoSeller settings.")
+            if challenge_type in REFUSALS:
+                raise AccountError(describe_refusal(challenge_type, metadata))
             # Only the owner's own codes are automated. Every other check stays with the account owner.
             by_code = challenge_id and challenge_type == "twostepverification"
             if not by_code or not self.authenticator or not confirm or confirmation or method == "GET":
