@@ -707,6 +707,6 @@ if __name__ == "__main__":
     try:
         asyncio.run(main())
     except (KeyboardInterrupt, ConsoleExit):
-        raise SystemExit("Stopped") from None
+        print("Stopped")
     except (ValueError, OSError, RobloxError, discord.DiscordException, EOFError) as error:
         raise SystemExit(str(error) or type(error).__name__) from None

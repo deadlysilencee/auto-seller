@@ -17,10 +17,17 @@ Sells your Roblox Limiteds for you. AutoSeller checks the current offers, sugges
 
 ## Quick start
 
-You need [Python 3.11 or newer](https://www.python.org/downloads/).
+You need [Python 3.11 or newer](https://www.python.org/downloads/). Download the project:
 
 ```
 git clone https://github.com/deadlysilencee/auto-seller.git
+```
+
+**Windows:** double-click `AutoSeller.bat`. The first time it installs the packages it needs. It opens Windows Terminal if you have it.
+
+**Other systems**, or if you prefer the command line:
+
+```
 cd auto-seller
 python -m pip install -r requirements.txt
 python main.py

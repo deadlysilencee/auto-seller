@@ -5,6 +5,8 @@
 *.md   text diff=markdown
 *.json text
 *.txt  text
+# Windows reads batch files reliably only with CRLF
+*.bat  text eol=crlf
 
 *.png  binary
 *.jpg  binary

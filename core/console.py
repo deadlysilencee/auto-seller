@@ -37,6 +37,8 @@ FEATURES = re.compile(r"\x1b\[\?([\d;]+)c")
 EVENT_MARKS = {"SUCCESS": ("✓", GREEN), "ERROR": ("✗", RED), "WARNING": ("!", YELLOW),
                "SKIPPING": ("–", DIM), "INFO": ("•", DIM)}
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+# The fonts of the classic Windows console lack these characters, or show them only sometimes.
+CLASSIC_SYMBOLS = str.maketrans("❯✓✗━▁▂▃▅▆▇", "►√×─__▄▄▄█")
 # A held key or a double click on one item must not act on the next one.
 SETTLE_SECONDS = 0.3
 # The longest text a field takes. A Roblox cookie has about 1,000 characters.
@@ -177,9 +179,8 @@ if os.name == "nt":
             self._modes = None
             self._events = deque()
             self.graphics = None
-            # The fonts of the classic console lack some block characters. Newer terminals draw them without a font.
-            modern = any(os.environ.get(name) for name in ("WT_SESSION", "TERM_PROGRAM", "TERMINAL_EMULATOR"))
-            self.blocks = BLOCKS if modern else BASIC_BLOCKS
+            # Newer terminals draw block characters themselves and find other symbols in any font.
+            self.classic = not any(os.environ.get(name) for name in ("WT_SESSION", "TERM_PROGRAM", "TERMINAL_EMULATOR"))
 
         def _read_mode(self, handle):
             mode = wintypes.DWORD()
@@ -196,6 +197,8 @@ if os.name == "nt":
             self.graphics = ask_graphics(lambda: "".join(
                 record.event.key.char for record in self._records()
                 if record.type == 1 and record.event.key.down and record.event.key.char != "\0"))
+            if self.graphics:  # A program that opens Windows Terminal as the default one does not set WT_SESSION.
+                self.classic = False
             return True
 
         def stop(self):
@@ -265,7 +268,7 @@ else:
             self._input = sys.stdin.fileno()
             self._mode = None
             self._events = deque()
-            self.graphics, self.blocks = None, BLOCKS
+            self.graphics, self.classic = None, False
 
         def start(self):
             """Read keys without waiting for Enter. Return False when this is not a real console."""
@@ -468,13 +471,13 @@ class LiveConsole:
         self._last_size = None
 
     def write(self, text):
-        sys.stdout.write(text)
+        sys.stdout.write(text.translate(CLASSIC_SYMBOLS) if self.terminal.classic else text)
         sys.stdout.flush()
 
     @property
     def picture_options(self):
         """What core.picture.render should use in this terminal."""
-        return {"graphics": getattr(self.terminal, "graphics", None), "blocks": getattr(self.terminal, "blocks", BLOCKS)}
+        return {"graphics": self.terminal.graphics, "blocks": BASIC_BLOCKS if self.terminal.classic else BLOCKS}
 
     def size(self):
         return os.get_terminal_size(sys.stdout.fileno())
@@ -634,10 +637,14 @@ class LiveConsole:
     def draw(self):
         size = self.size()
         width, height = size.columns - 1, size.lines
-        # When space runs out, keep the menu and the latest message, and drop the top of the item card.
         view, messages = self._topmost(self._screens, (lambda size: [], True))
         messages = messages and bool(self.events)
-        lines = [*view(size), [], *self._topmost(self._bodies, list)()][-max(1, height - (2 if messages else 0)):]
+        # When space runs out, keep the menu and the latest message. Drop blank lines first, then the top of the item card.
+        above, below = list(view(size)), [[], *self._topmost(self._bodies, list)()]
+        room = max(1, height - (2 if messages else 0))
+        while [] in above and len(above) + len(below) > room:
+            above.remove([])
+        lines = [*above, *below][-room:]
         free = height - len(lines) - 1
         if messages and free > 0:
             heading = [[("  Recent activity", DIM)]] if free > 3 else []

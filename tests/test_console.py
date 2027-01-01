@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 from core.console import (HOVER, ConsoleExit, LiveConsole, Mouse, NumberField, Option, Terminal, TextField, fit,
                           parse_input)
+from core.picture import BASIC_BLOCKS
 from core.visuals import Display
 
 if os.name == "nt":
@@ -21,6 +22,7 @@ class ScriptedTerminal:
     def __init__(self, *events):
         self.events = list(events)
         self.gap = True
+        self.graphics, self.classic = None, False
         self.stop = Mock()
 
     def read(self):
@@ -62,6 +64,28 @@ class ConsoleTests(unittest.IsolatedAsyncioTestCase):
                                (["down", "down", "enter"], "a"), (["wheeldown", "x", "2", "enter"], "c")):
             with self.subTest(keys=keys):
                 self.assertEqual((await self.choose(*keys))[0], expected)
+
+    async def test_classic_console_gets_only_symbols_of_its_fonts(self):
+        terminal = ScriptedTerminal()
+        console = LiveConsole(terminal)
+        with patch("sys.stdout") as output:
+            console.write("❯ ✓ ▁▅█")
+            terminal.classic = True
+            console.write("❯ ✓ ✗ ▁▂▃▄▅▆▇█")
+        self.assertEqual([call.args[0] for call in output.write.call_args_list], ["❯ ✓ ▁▅█", "► √ × __▄▄▄▄██"])
+        self.assertEqual(console.picture_options, {"graphics": None, "blocks": BASIC_BLOCKS})
+
+    async def test_blank_lines_give_way_before_the_header(self):
+        console = FakeConsole(lines=8)
+        shown = []
+        console._find_buttons = lambda lines: shown.append(["".join(text for text, *_ in line) for line in lines]) or {}
+        view = [[], [("Header", "")], [], [("Card", "")], []]
+        with console.screen(lambda size: list(view)):
+            for height in (8, 5, 3, 2):
+                console.dimensions = os.terminal_size((80, height))
+                console.draw()
+        self.assertEqual(shown, [["", "Header", "", "Card", "", ""], ["Header", "", "Card", "", ""],
+                                 ["Header", "Card", ""], ["Card", ""]])
 
     async def test_held_enter_does_not_confirm_the_next_menu(self):
         console = FakeConsole("enter", "enter")
