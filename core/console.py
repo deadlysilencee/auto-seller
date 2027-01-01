@@ -10,11 +10,12 @@ import unicodedata
 from collections import deque
 from contextlib import contextmanager
 from datetime import datetime
-from time import monotonic
+from time import monotonic, sleep
 from typing import NamedTuple
 
 import aioconsole
 
+from .picture import BASIC_BLOCKS, BLOCKS, Graphics, Pixels
 from .visuals import BaseColors, Display
 
 BOLD = "\x1b[1m"
@@ -29,6 +30,10 @@ HOVER = "\x1b[1;38;2;255;255;255;48;2;125;0;145m"
 
 # Report every mouse movement, with coordinates in the SGR format.
 MOUSE_ON, MOUSE_OFF = "\x1b[?1003h\x1b[?1006h", "\x1b[?1006l\x1b[?1003l"
+# Ask for the background color, the size of a character cell and the list of features. All terminals answer the last one.
+GRAPHICS_QUERY = "\x1b]11;?\x1b\\\x1b[16t\x1b[c"
+GRAPHICS_TIMEOUT = 0.5
+FEATURES = re.compile(r"\x1b\[\?([\d;]+)c")
 EVENT_MARKS = {"SUCCESS": ("✓", GREEN), "ERROR": ("✗", RED), "WARNING": ("!", YELLOW),
                "SKIPPING": ("–", DIM), "INFO": ("•", DIM)}
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -108,6 +113,30 @@ def fit(line, width):
     return "".join(output)
 
 
+def parse_graphics(reply):
+    """Read the answer to GRAPHICS_QUERY. Return None if the terminal cannot show Sixel pictures."""
+    features = FEATURES.search(reply)
+    if not features or "4" not in features[1].split(";")[1:]:
+        return None
+    size = re.search(r"\x1b\[6;(\d+);(\d+)t", reply)
+    height, width = map(int, size.groups()) if size else (20, 10)
+    if not (4 <= width <= 50 and 8 <= height <= 100):
+        return None
+    color = re.search(r"\x1b\]11;rgb:([\da-f]+)/([\da-f]+)/([\da-f]+)", reply, re.IGNORECASE)
+    return Graphics(width, height, color and tuple(int(part, 16) * 255 / (16 ** len(part) - 1) for part in color.groups()))
+
+
+def ask_graphics(read):
+    """Ask the terminal about pictures. `read` returns the characters that have arrived."""
+    sys.stdout.write(GRAPHICS_QUERY)
+    sys.stdout.flush()
+    reply, deadline = "", monotonic() + GRAPHICS_TIMEOUT
+    while not FEATURES.search(reply) and monotonic() < deadline:
+        reply += read()
+        sleep(0.002)
+    return parse_graphics(reply)
+
+
 if os.name == "nt":
     import ctypes
     from ctypes import wintypes
@@ -147,6 +176,10 @@ if os.name == "nt":
             self._output = self._api.GetStdHandle(-11)
             self._modes = None
             self._events = deque()
+            self.graphics = None
+            # The fonts of the classic console lack some block characters. Newer terminals draw them without a font.
+            modern = any(os.environ.get(name) for name in ("WT_SESSION", "TERM_PROGRAM", "TERMINAL_EMULATOR"))
+            self.blocks = BLOCKS if modern else BASIC_BLOCKS
 
         def _read_mode(self, handle):
             mode = wintypes.DWORD()
@@ -160,6 +193,9 @@ if os.name == "nt":
             self._modes = modes
             # Mouse input replaces QuickEdit selection. Ctrl+C keeps arriving as a signal.
             self._api.SetConsoleMode(self._input, modes[0] & ~(0x0002 | 0x0004 | 0x0040 | 0x0200) | 0x0001 | 0x0010 | 0x0080)
+            self.graphics = ask_graphics(lambda: "".join(
+                record.event.key.char for record in self._records()
+                if record.type == 1 and record.event.key.down and record.event.key.char != "\0"))
             return True
 
         def stop(self):
@@ -204,14 +240,19 @@ if os.name == "nt":
                 return [Mouse("move", mouse.x, mouse.y)]
             return []
 
+        def _records(self):
+            """Return the console input that has arrived."""
+            count = wintypes.DWORD()
+            if not self._api.GetNumberOfConsoleInputEvents(self._input, ctypes.byref(count)) or not count.value:
+                return []
+            records = (_Record * min(count.value, 128))()
+            self._api.ReadConsoleInputW(self._input, records, len(records), ctypes.byref(count))
+            return records[:count.value]
+
         def read(self):
             """Return the next key name or Mouse event, or None."""
-            count = wintypes.DWORD()
-            if not self._events and self._api.GetNumberOfConsoleInputEvents(self._input, ctypes.byref(count)) \
-                    and count.value:
-                records = (_Record * min(count.value, 128))()
-                self._api.ReadConsoleInputW(self._input, records, len(records), ctypes.byref(count))
-                for record in records[:count.value]:
+            if not self._events:
+                for record in self._records():
                     self._events.extend(self._translate(record))
             return self._events.popleft() if self._events else None
 else:
@@ -224,6 +265,7 @@ else:
             self._input = sys.stdin.fileno()
             self._mode = None
             self._events = deque()
+            self.graphics, self.blocks = None, BLOCKS
 
         def start(self):
             """Read keys without waiting for Enter. Return False when this is not a real console."""
@@ -231,6 +273,7 @@ else:
                 return False
             self._mode = termios.tcgetattr(self._input)
             tty.setcbreak(self._input)
+            self.graphics = ask_graphics(self._characters)
             return True
 
         def stop(self):
@@ -238,14 +281,20 @@ else:
                 termios.tcsetattr(self._input, termios.TCSADRAIN, self._mode)
                 self._mode = None
 
+        def _characters(self):
+            if not select.select([self._input], [], [], 0)[0]:
+                return ""
+            return os.read(self._input, 1024).decode(errors="ignore")
+
         def read(self):
             """Return the next key name or Mouse event, or None."""
-            if not self._events and select.select([self._input], [], [], 0)[0]:
-                self._events.extend(parse_input(os.read(self._input, 1024).decode(errors="ignore")))
+            if not self._events:
+                self._events.extend(parse_input(self._characters()))
             return self._events.popleft() if self._events else None
 
 
-INPUT_PATTERN = re.compile(r"\x1b\[<(\d+);(\d+);(\d+)([Mm])|\x1b[\[O]([0-9;]*[~A-Za-z])|(.)", re.DOTALL)
+INPUT_PATTERN = re.compile(r"\x1b\[<(\d+);(\d+);(\d+)([Mm])|\x1b[\[O]([0-9;?]*[~A-Za-z])|"
+                           r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|(.)", re.DOTALL)
 SEQUENCES = {"A": "up", "B": "down", "D": "left", "C": "right", "5~": "pageup", "6~": "pagedown"}
 CHARACTERS = {"\r": "enter", "\n": "enter", "\x1b": "esc", "\x08": "backspace", "\x7f": "backspace", "\t": "tab",
               "\x03": "interrupt"}
@@ -261,7 +310,7 @@ def parse_input(data):
         elif sequence:
             if sequence in SEQUENCES:
                 yield SEQUENCES[sequence]
-        else:
+        elif char:  # An empty one is a late answer to GRAPHICS_QUERY.
             yield CHARACTERS.get(char, char)
 
 
@@ -396,7 +445,7 @@ class EventHandler(logging.Handler):
 class LiveConsole:
     """Redraws one screen in place. The event history is printed when it closes.
 
-    Screen lines are lists of (text, style) parts. A part with a third item, a Click, is a button.
+    Screen lines are lists of (text, style) parts. A third item makes a part a button (Click) or a picture (Pixels).
     """
 
     live = True
@@ -421,6 +470,11 @@ class LiveConsole:
     def write(self, text):
         sys.stdout.write(text)
         sys.stdout.flush()
+
+    @property
+    def picture_options(self):
+        """What core.picture.render should use in this terminal."""
+        return {"graphics": getattr(self.terminal, "graphics", None), "blocks": getattr(self.terminal, "blocks", BLOCKS)}
 
     def size(self):
         return os.get_terminal_size(sys.stdout.fileno())
@@ -557,12 +611,22 @@ class LiveConsole:
         buttons = {}
         for row, line in enumerate(lines):
             x = 0
-            for text, _, *click in line:
+            for text, _, *extra in line:
                 end = x + cells(text)
-                if click:
-                    buttons[row, click[0]] = buttons.get((row, click[0]), (x,))[0], end
+                if extra and isinstance(extra[0], Click):
+                    buttons[row, extra[0]] = buttons.get((row, extra[0]), (x,))[0], end
                 x = end
         return buttons
+
+    @staticmethod
+    def _render(line, width):
+        """Return what to write for a line. Pictures come last, because text erases what it covers."""
+        output, x = f"{fit(line, width)}\x1b[K", 0
+        for text, _, *extra in line:
+            if extra and isinstance(extra[0], Pixels) and x + cells(text) <= width:
+                output += f"\x1b[{x + 1}G{extra[0].data}"
+            x += cells(text)
+        return output
 
     def _button_at(self, x, y):
         return next((click for (row, click), (start, end) in self._buttons.items() if row == y and start <= x < end), None)
@@ -582,9 +646,9 @@ class LiveConsole:
         hovered = self._pointer and self._button_at(*self._pointer)
         if hovered:
             row = self._pointer[1]
-            lines[row] = [(text, HOVER if click == [hovered] else style) for text, style, *click in lines[row]]
+            lines[row] = [(text, HOVER if extra == [hovered] else style, *extra) for text, style, *extra in lines[row]]
 
-        rendered = [fit(line, width) for line in lines]
+        rendered = [self._render(line, width) for line in lines]
         changes = []
         if size != self._last_size:
             changes.append("\x1b[2J")
@@ -592,7 +656,7 @@ class LiveConsole:
         # Rewriting only the changed lines in one synchronized update avoids flicker.
         for row, line in enumerate(rendered):
             if row >= len(self._last_lines) or line != self._last_lines[row]:
-                changes.append(f"\x1b[{row + 1};1H{line}\x1b[K")
+                changes.append(f"\x1b[{row + 1};1H{line}")
         if len(rendered) < len(self._last_lines):
             changes.append(f"\x1b[{len(rendered) + 1};1H\x1b[J")
         if changes:

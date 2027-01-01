@@ -55,8 +55,8 @@ class ChartTests(unittest.TestCase):
 
     def test_image_is_a_valid_png_with_the_line(self):
         for data in (history((10, 50, 0)), history(*((ago, 500 + ago, 2) for ago in range(200)))):
-            width, height, rows = decode_png(png_chart(data, 90, TODAY))
+            width, height, size, rows = decode_png(png_chart(data, 90, TODAY))
             self.assertEqual((width, height), (800, 340))
-            colors = {pixel[:3] for row in rows[40:215] for pixel in row}
+            colors = {tuple(row[x:x + 3]) for row in rows[40:215] for x in range(0, len(row), size)}
             self.assertIn(PRICE_COLOR, colors)
-            self.assertEqual(rows[0][0][:3], BACKGROUND)
+            self.assertEqual(tuple(rows[0][:3]), BACKGROUND)

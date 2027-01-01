@@ -53,6 +53,8 @@ The answers are saved to `config.json`.
 
 To select text with the mouse, hold Shift in most terminals. The picture needs a window of at least 78 × 30 characters, and the chart needs about 90 columns.
 
+The picture is sharp in terminals that support Sixel, such as Windows Terminal 1.22 or newer. Other terminals draw it with block characters.
+
 ## Settings
 
 Press S to change settings in the console. They are saved at once, and AutoSeller tells you if it has to start again. You can also edit `config.json` yourself. The main options in `Auto_Sell`:

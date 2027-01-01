@@ -267,7 +267,8 @@ class AutoSeller(ConfigLoader):
                 if (response.content_length or 0) > 1_000_000:
                     raise ValueError("Thumbnail is too large")
                 data = await response.read()
-            item.picture = await asyncio.to_thread(render, data, PICTURE_WIDTH, PICTURE_HEIGHT)
+            item.picture = await asyncio.to_thread(render, data, PICTURE_WIDTH, PICTURE_HEIGHT,
+                                                   **self.console.picture_options)
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, struct.error, zlib.error) as error:
             logger.info("No picture for %s (%s)", item.name, type(error).__name__)
             item.picture = None

@@ -83,7 +83,7 @@ async def get_assets_thumbnails(asset_ids, auth: Auth):
         ids = asset_ids[start:start + 100]
         try:
             data = await auth.request("GET", "https://thumbnails.roblox.com/v1/assets", params={
-                "assetIds": ",".join(map(str, ids)), "size": "150x150", "format": "Png",
+                "assetIds": ",".join(map(str, ids)), "size": "420x420", "format": "Png",
             })
         except RobloxError:
             continue
