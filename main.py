@@ -4,6 +4,7 @@ import os
 import struct
 import zlib
 from collections import deque
+from itertools import chain, islice
 from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -24,7 +25,7 @@ try:
                                 get_user_inventory)
     from core.instances import Item
     from core.main_tools import BuyChecker, ConfigLoader
-    from core.picture import render
+    from core.picture import render_aside
     from core.setup import Setup
     from core.utils import ConfigFile, FileSync, send_webhook
     from core.visuals import Display
@@ -33,8 +34,10 @@ except ModuleNotFoundError as error:
     raise SystemExit(f"Missing {error.name}. Run: python -m pip install -r requirements.txt") from error
 
 ROOT = Path(__file__).resolve().parent
-# Prices of an item that was loaded in advance are checked again after this time.
+# The lowest offer for an item that was loaded in advance is checked again after this time.
 QUOTE_LIFETIME = timedelta(minutes=1)
+# Seconds an item stays open before its offers are looked up.
+PLACE_DELAY = 0.7
 # Settings that only a new start can apply. All others change while AutoSeller runs.
 RESTART_SETTINGS = ("auto_sell", "sort_items_by", "creators_blacklist", "discord_bot", "bot_token", "bot_prefix",
                     "buy_webhook", "presence_enabled")
@@ -74,6 +77,11 @@ class Listing:
 class AutoSeller(ConfigLoader):
     cookie_check_interval = 2
     batch_limit = 50
+    # So many items are loaded before the user gets to them. Roblox allows loading 50 a minute, and a few of those
+    # stay free for other requests, such as refreshing prices.
+    items_ahead = 40
+    items_at_once = 4
+    pictures_at_once = 3
 
     def __init__(self, config, blacklist, seen, console=None, config_file=None):
         super().__init__(config)
@@ -98,6 +106,13 @@ class AutoSeller(ConfigLoader):
         self.advance_error = None
         self._advance_task = None
         self._prefetch_task = None
+        self._ahead_task = None
+        self._item_tasks = {}
+        self._picture_tasks = set()
+        self._presence_lock = asyncio.Lock()
+        self._presence_item = None
+        self._place_item = None
+        self._place_lock = asyncio.Lock()
         self._listing_lock = asyncio.Lock()
         self._listing_tasks = set()
         self._side_tasks = set()
@@ -125,6 +140,17 @@ class AutoSeller(ConfigLoader):
     @property
     def pending_item_count(self):
         return len(self._pending_items)
+
+    @property
+    def item_count(self):
+        """All items of this run. Those that turn out to have no copies to sell are taken away while they load."""
+        return len(self._items) + len(self._pending_items)
+
+    @property
+    def left_count(self):
+        """How many items still wait for a decision, with the current one."""
+        ahead = self.items[self.last_page:]
+        return len(self._pending_items) + sum(item.id not in self.listings for item in ahead)
 
     @property
     def advancing(self):
@@ -186,42 +212,59 @@ class AutoSeller(ConfigLoader):
                       if int(item["id"]) in allowed]
         for item in candidates:
             item.price_book = self.price_book
+            if self.console.live and (urlsplit(item.thumbnail).hostname or "").endswith(".rbxcdn.com"):
+                item.picture = []
         key = {"name": "name", "creator": "creator_name", "price": "price"}[self.sort_items_by]
         self._pending_items = deque(sorted(candidates, key=lambda item: (
             getattr(item, key) is None, getattr(item, key), item.id)))
         self.price_book.remember(details[item.id] for item in self._pending_items)
         Display.info(f"Found {self.pending_item_count} resale candidates. Checking the first eligible item.")
+        self.load_pictures()
         await self._load_next_eligible_item()
         self.loaded_time = datetime.now(timezone.utc)
 
     async def _load_next_eligible_item(self):
         while self._pending_items:
             item = self._pending_items[0]
-            await item.fetch_collectibles()
-            if item.eligible_copies(self.keep_copy, self.keep_serials):
-                await item.prepare(self.under_cut_amount, self.under_cut_type)
-                self._items[item.id] = self._pending_items.popleft()
-                if self.console.live and (urlsplit(item.thumbnail).hostname or "").endswith(".rbxcdn.com"):
-                    item.picture = []
-                    self._run_aside(self._load_picture(item))
-                return True
+            try:
+                await self._start_loading(item)
+            finally:
+                del self._item_tasks[item.id]  # After an error the next try starts again.
             self._pending_items.popleft()
+            if item.eligible_copies(self.keep_copy, self.keep_serials):
+                self._items[item.id] = item
+                return True
         return False
 
+    def _start_loading(self, item):
+        task = self._item_tasks.get(item.id)
+        if task is None or (task.done() and (task.cancelled() or task.exception())):
+            task = self._item_tasks[item.id] = asyncio.create_task(self._load_item(item))
+        return task
+
+    async def _load_item(self, item):
+        await item.fetch_collectibles()
+        if item.eligible_copies(self.keep_copy, self.keep_serials):
+            await item.prepare(self.under_cut_amount, self.under_cut_type)
+
     async def _update_presence(self):
-        if self.rich_presence is None:
-            return
-        try:
-            await self.rich_presence.update(
-                state=f"Item {self.current_index + 1} · {self.pending_item_count} to check",
-                details=f"Selling {self.current.name}", large_image=self.current.thumbnail,
-                buttons=[{"url": self.current.link, "label": "Selling Item"},
-                         {"url": URL_REPOSITORY, "label": "AutoSeller"}],
-                start=int(self.loaded_time.timestamp()),
-            )
-        except (OSError, PyPresenceException, asyncio.TimeoutError):
-            self.rich_presence = None
-            Display.info("Discord Rich Presence disconnected")
+        async with self._presence_lock:
+            item = self.current
+            # Several items may have passed while the previous update was on its way.
+            if self.rich_presence is None or self._presence_item is item:
+                return
+            self._presence_item = item
+            try:
+                await self.rich_presence.update(
+                    state=f"Item {self.current_index + 1} of {self.item_count}",
+                    details=f"Selling {item.name}", large_image=item.thumbnail,
+                    buttons=[{"url": item.link, "label": "Selling Item"},
+                             {"url": URL_REPOSITORY, "label": "AutoSeller"}],
+                    start=int(self.loaded_time.timestamp()),
+                )
+            except (OSError, PyPresenceException, asyncio.TimeoutError):
+                self.rich_presence = None
+                Display.info("Discord Rich Presence disconnected")
 
     def _save_cookie(self, old, new):
         try:
@@ -257,6 +300,24 @@ class AutoSeller(ConfigLoader):
         task = asyncio.create_task(work)
         self._side_tasks.add(task)
         task.add_done_callback(self._side_tasks.discard)
+        return task
+
+    def load_pictures(self):
+        """Draw the pictures of the next items in the background, even before their prices are known."""
+        for _ in range(self.pictures_at_once - len(self._picture_tasks)):
+            task = self._run_aside(self._load_pictures())
+            self._picture_tasks.add(task)
+            task.add_done_callback(self._picture_tasks.discard)
+
+    async def _load_pictures(self):
+        while True:
+            # Look again each time, because the user may have moved on.
+            upcoming = islice(chain(self.items[self.current_index:], self._pending_items), self.items_ahead + 1)
+            item = next((item for item in upcoming if item.picture == [] and not item.picture_started), None)
+            if item is None:
+                return
+            item.picture_started = True
+            await self._load_picture(item)
 
     async def _load_picture(self, item):
         """Draw the thumbnail for the console. A missing picture never affects selling."""
@@ -267,8 +328,7 @@ class AutoSeller(ConfigLoader):
                 if (response.content_length or 0) > 1_000_000:
                     raise ValueError("Thumbnail is too large")
                 data = await response.read()
-            item.picture = await asyncio.to_thread(render, data, PICTURE_WIDTH, PICTURE_HEIGHT,
-                                                   **self.console.picture_options)
+            item.picture = await render_aside(data, PICTURE_WIDTH, PICTURE_HEIGHT, **self.console.picture_options)
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, struct.error, zlib.error) as error:
             logger.info("No picture for %s (%s)", item.name, type(error).__name__)
             item.picture = None
@@ -341,7 +401,8 @@ class AutoSeller(ConfigLoader):
             self._closing = True
             self.cancel_all()
             try:
-                navigation = [task for task in (self._advance_task, self._prefetch_task, *self._side_tasks) if task]
+                navigation = [task for task in (self._advance_task, self._ahead_task, self._prefetch_task,
+                                                *self._item_tasks.values(), *self._side_tasks) if task]
                 for task in navigation:
                     task.cancel()
                 with self.console.busy("Finishing the current copy. Press Ctrl+C to stop at once"
@@ -369,10 +430,23 @@ class AutoSeller(ConfigLoader):
                 if self.restart_requested:
                     return
 
-    def prefetch_next_item(self):
-        if self._prefetch_task is None and self._pending_items and not self.done \
-                and len(self._items) == self.current_index + 1:
-            self._prefetch_task = asyncio.create_task(self._load_next_eligible_item())
+    def load_ahead(self):
+        """Load the next items in the background, so that each of them opens at once."""
+        if self._ahead_task is None or self._ahead_task.done():
+            self._ahead_task = asyncio.create_task(self._load_ahead())
+        self.load_pictures()
+
+    async def _load_ahead(self):
+        try:
+            while (missing := self.current_index + 1 + self.items_ahead - len(self._items)) > 0 and not self.done:
+                # Several items load at the same time, but they always open in their order.
+                for item in islice(self._pending_items, min(missing, self.items_at_once)):
+                    self._start_loading(item)
+                if not await self._load_position(len(self._items)):
+                    return
+        except RobloxError as error:
+            # Loading is tried again when the user gets there, and then the error is shown.
+            logger.info("Could not load items in advance (%s)", error)
 
     async def _load_position(self, position):
         """Load items until the one at `position` is available. Return False if the inventory ends before it."""
@@ -390,12 +464,32 @@ class AutoSeller(ConfigLoader):
         return True
 
     async def _renew_quote(self, item):
-        """Check prices again if the item was loaded long before it is shown."""
+        """Check the lowest offer again if the item was loaded long before it is shown."""
         if item.quoted_at and datetime.now() - item.quoted_at > QUOTE_LIFETIME:
             try:
-                await item.prepare(self.under_cut_amount, self.under_cut_type)
+                await item.renew_offer(self.under_cut_amount, self.under_cut_type)
             except RobloxError as error:
                 Display.error(f"{item.name}: could not update prices ({error})")
+
+    def look_up_place(self, item):
+        """Find out in the background where the user's own offer stands among all offers."""
+        self._place_item = item
+        if item.copies_on_sale and item.offers_outdated:
+            self._run_aside(self._look_up_place(item))
+
+    async def _look_up_place(self, item):
+        # Roblox allows ten of these requests a minute, so leave out items the user only passes by.
+        await asyncio.sleep(PLACE_DELAY)
+        async with self._place_lock:
+            if self._place_item is not item or not item.offers_outdated:
+                return
+            try:
+                await item.fetch_offers()
+            except RobloxError as error:
+                logger.info("Could not load the offers for %s (%s)", item.name, error)
+                return
+        if self.control_panel:
+            await self.control_panel.refresh()
 
     async def _advance(self):
         try:
@@ -412,9 +506,8 @@ class AutoSeller(ConfigLoader):
             self._advance_pending = False
             self.advance_error = None
             if loaded:
-                if not self.auto_sell:
-                    self.prefetch_next_item()
-                await self._update_presence()
+                self.load_ahead()
+                self._run_aside(self._update_presence())
         finally:
             self.item_changed.set()
             self.item_changed = asyncio.Event()
@@ -434,26 +527,31 @@ class AutoSeller(ConfigLoader):
             logger.exception("Could not load the next resale item")
             self.advance_error = "Could not load the next item. Try again."
         if self.control_panel:
-            await self.control_panel.refresh()
+            # Not awaited, because the console must not wait for Discord.
+            self._run_aside(self.control_panel.refresh())
 
     async def _list_item(self, item, listing):
+        try:
+            await self._list_copies(item, listing)
+        finally:
+            # The next item in the queue does not wait for this message.
+            if listing.count and self.sale_webhook:
+                await self.send_sale_webhook(item, listing.count)
+
+    async def _list_copies(self, item, listing):
         async with self._listing_lock:
             if listing.cancelled:
                 return
             listing.started = True
-            try:
-                async with aclosing(item.sell_collectibles(
-                    keep_copy=self.keep_copy, keep_serials=self.keep_serials,
-                    skip_on_sale=self.skip_on_sale, skip_if_cheapest=self.skip_if_cheapest,
-                    cancelled=lambda: listing.cancelled,
-                )) as copies:
-                    async for copy in copies:
-                        self.total_sold += 1
-                        listing.count += 1
-                        Display.success(f"Listed {item.name} ({copy.instance_id}) for {item.price_to_sell} Robux")
-            finally:
-                if listing.count and self.sale_webhook:
-                    await self.send_sale_webhook(item, listing.count)
+            async with aclosing(item.sell_collectibles(
+                keep_copy=self.keep_copy, keep_serials=self.keep_serials,
+                skip_on_sale=self.skip_on_sale, skip_if_cheapest=self.skip_if_cheapest,
+                cancelled=lambda: listing.cancelled,
+            )) as copies:
+                async for copy in copies:
+                    self.total_sold += 1
+                    listing.count += 1
+                    Display.success(f"Listed {item.name} ({copy.instance_id}) for {item.price_to_sell} Robux")
             if listing.cancelled:
                 return
             if self.save_progress and item.eligible_copies(self.keep_copy, self.keep_serials):
@@ -634,7 +732,7 @@ class AutoSeller(ConfigLoader):
         elif self.auto_sell:
             await self._auto_selling()
         else:
-            self.prefetch_next_item()
+            self.load_ahead()
             finished = await self.console_panel.run()
             with self.console.busy(lambda: f"Finishing listings: {self.pending_listings} left"):
                 await asyncio.gather(*self._listing_tasks)

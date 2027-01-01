@@ -27,6 +27,7 @@ class Market:
                                 for name in "abc"[:copies]] for number in range(1, count + 1)}
         self.lowest = dict.fromkeys(self.copies, 101)
         self.catalog = {}
+        self.offers = {}
         self.calls = []
         self.errors = {}
         self.pause = asyncio.Event()
@@ -56,6 +57,8 @@ class Market:
             return {"itemInstances": [dict(row) for row in self.copies[number]], "nextPageCursor": None}
         if url.endswith("/get-resale-parameters"):
             return {"priceFloor": 95}
+        if url.endswith("/resellers") and number in self.offers:
+            return {"data": [{"collectibleItemInstanceId": copy, "price": price} for copy, price in self.offers[number]]}
         if url.endswith("/resellers"):
             return {"data": [{"price": self.lowest[number]}] if self.lowest[number] else []}
         if url.endswith("/resale-data"):

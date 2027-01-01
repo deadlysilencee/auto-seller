@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from ..chart import read_history
 from ..clients import RobloxError
@@ -10,6 +10,10 @@ from .collectible import Collectible
 
 
 class Item:
+    # Listing uses the copies found when the item was loaded, unless that was too long ago.
+    copies_lifetime = timedelta(minutes=5)
+    offers_lifetime = timedelta(minutes=1)
+
     def __init__(self, details, auth, thumbnail=None):
         self.id = int(details["id"])
         self.item_id = details["collectibleItemId"]
@@ -20,6 +24,8 @@ class Item:
         self.quantity = details.get("totalQuantity")
         unsold = details.get("unitsAvailableForConsumption")
         self.quantity_sold = self.quantity - unsold if self.quantity and unsold is not None else None
+        # Roblox marks its own limiteds as Limited or LimitedUnique, and those of other creators as Collectible.
+        self.is_ugc = not {"Limited", "LimitedUnique"}.intersection(details.get("itemRestrictions") or ())
         self.creator_name = details.get("creatorName") or "Unknown"
         creator_path = "groups" if details.get("creatorType") == "Group" else "users"
         self.creator_link = f"https://www.roblox.com/{creator_path}/{details['creatorTargetId']}"
@@ -27,34 +33,58 @@ class Item:
         self.auth = auth
         self.price_book = None
         self.collectibles = []
+        self.copies_known_at = None
         self.price_floor = None
         self.price_to_sell = None
         self.lowest_resale_price = None
+        # The cheapest offers of all sellers in Roblox's order, as (copy ID, price).
+        self.offers = []
+        self.offers_known_at = None
         self.recent_average_price = None
         self.latest_sale = None
         self.quoted_at = None
         # Daily prices and sales for the chart, or None while they are unknown.
         self.history = None
-        # Console lines with the thumbnail: an empty list while loading, None when there is none.
+        # Console lines with the thumbnail: an empty list until it is drawn, None when there is none.
         self.picture = None
+        self.picture_started = False
+
+    @property
+    def kind(self):
+        return "UGC Limited" if self.is_ugc else "Limited"
 
     async def _find_lowest_offer(self, exact):
         """Return (price, time). The list of offers is exact, and the price book saves requests."""
         if self.price_book and not exact and (offer := await self.price_book.lowest(self.id)):
             return offer
-        listings = await self.auth.request("GET", f"{self.api_url}/resellers", params={"limit": 10})
-        return min((row["price"] for row in listings["data"]), default=None), datetime.now()
+        await self.fetch_offers()
+        return self.lowest_resale_price, self.offers_known_at
+
+    async def fetch_offers(self):
+        """Load the offers of all sellers. The price to sell stays, because the user may be looking at it."""
+        self.offers_known_at = datetime.now()  # Set first, so that a failure is not repeated at once.
+        listings = await self.auth.request("GET", f"{self.api_url}/resellers", params={"limit": 100})
+        self.offers = [(row.get("collectibleItemInstanceId"), row["price"]) for row in listings["data"]]
+        self.lowest_resale_price = min((price for _, price in self.offers), default=None)
+        self.quoted_at = self.offers_known_at = datetime.now()
+
+    @property
+    def offers_outdated(self):
+        return self.offers_known_at is None or datetime.now() - self.offers_known_at > self.offers_lifetime
 
     def suggest_price(self, undercut_amount, undercut_type):
         """Return the price to offer, or None without other offers to compare with."""
         if not self.lowest_resale_price:
             return None
-        own_price = min((copy.sale_price for copy in self.collectibles if copy.on_sale and copy.sale_price),
-                        default=None)
-        if own_price is not None and own_price <= self.lowest_resale_price:
+        if self.own_price is not None and self.own_price <= self.lowest_resale_price:
             # The cheapest offer is already ours, so match it instead of undercutting ourselves.
-            return max(self.price_floor, own_price)
+            return max(self.price_floor, self.own_price)
         return define_sale_price(undercut_amount, undercut_type, self.price_floor, self.lowest_resale_price)
+
+    async def renew_offer(self, undercut_amount, undercut_type):
+        """Update the lowest offer only. The price floor and the history hardly change within minutes."""
+        self.lowest_resale_price, self.quoted_at = await self._find_lowest_offer(False)
+        self.price_to_sell = self.suggest_price(undercut_amount, undercut_type)
 
     async def prepare(self, undercut_amount, undercut_type, exact=False):
         parameters, offer = await asyncio.gather(
@@ -91,6 +121,28 @@ class Item:
     @property
     def copies_on_sale(self):
         return [copy for copy in self.collectibles if copy.on_sale]
+
+    @property
+    def own_price(self):
+        """The price of the cheapest own copy on sale, or None."""
+        return min((copy.sale_price for copy in self.copies_on_sale if copy.sale_price), default=None)
+
+    def describe_own_offer(self):
+        """Return (text, whether it comes first) for the cheapest own copy on sale, or None without one."""
+        price = self.own_price
+        if price is None:
+            return None
+        own = {copy.instance_id: copy.sale_price for copy in self.copies_on_sale}
+        shown = f"{'from ' if len(set(own.values())) > 1 else ''}{price:,}"
+        place = next((place for place, (copy, offered) in enumerate(self.offers, 1) if own.get(copy) == offered), None)
+        if place == 1:
+            following = next((offered for copy, offered in self.offers if copy not in own), None)
+            return f"{shown} · first, {f'next {following:,}' if following else 'no other offers'}", True
+        if place:
+            return f"{shown} · #{place}, {self.compare_price(price)}", False
+        # Without the list of offers, another seller may have the same price.
+        cheapest = self.lowest_resale_price is None or price <= self.lowest_resale_price
+        return f"{shown} · {'lowest price' if cheapest else self.compare_price(price)}", cheapest
 
     def price_suggestions(self, undercut_amount, undercut_type):
         """Return (label, price) pairs for quick pricing, highest first and without repeats."""
@@ -130,6 +182,7 @@ class Item:
                     row["saleState"] == "OnSale", row.get("price"), row["isHeld"],
                 )
         self.collectibles = list(copies.values())
+        self.copies_known_at = datetime.now()
 
     def eligible_copies(self, keep_copy, keep_serials):
         def protected(copy):
@@ -144,14 +197,21 @@ class Item:
                                 cancelled=lambda: False):
         if self.price_to_sell is None or self.price_to_sell < self.price_floor:
             raise ValueError(f"Enter a price of at least {self.price_floor} Robux")
-        await self.fetch_collectibles()
+        # A copy bought meanwhile must not count as the one to keep.
+        if keep_copy or self.copies_known_at is None or datetime.now() - self.copies_known_at > self.copies_lifetime:
+            await self.fetch_collectibles()
         for copy in self.eligible_copies(keep_copy, keep_serials):
             if cancelled():
                 return
             if copy.on_sale and (skip_on_sale or copy.sale_price == self.price_to_sell or
                                  (skip_if_cheapest and copy.sale_price == self.lowest_resale_price)):
                 continue
-            await copy.sell(self.price_to_sell, self.auth)
+            try:
+                await copy.sell(self.price_to_sell, self.auth)
+            except RobloxError:
+                self.copies_known_at = None  # Look again before the next try.
+                raise
+            self.offers_known_at = None
             yield copy
 
     async def take_off_sale(self):
@@ -159,4 +219,5 @@ class Item:
         await self.fetch_collectibles()
         for copy in self.copies_on_sale:
             await copy.take_off_sale(self.auth)
+            self.offers_known_at = None
             yield copy

@@ -662,11 +662,16 @@ class LiveConsole:
         width, height = size.columns - 1, size.lines
         view, messages = self._topmost(self._screens, (lambda size: [], True))
         messages = messages and bool(self.events)
-        # When space runs out, keep the menu and the latest message. Drop blank lines first, then the top of the item card.
+        # When space runs out, keep the menu and the latest message. Blank lines go first, those of the menu last, and
+        # then the top of the item card.
         above, below = list(view(size)), [[], *self._topmost(self._bodies, list)()]
         room = max(1, height - (2 if messages else 0))
         while [] in above and len(above) + len(below) > room:
             above.remove([])
+        while [] in below and len(above) + len(below) > room:
+            below.reverse()
+            below.remove([])
+            below.reverse()
         lines = [*above, *below][-room:]
         free = height - len(lines) - 1
         if messages and free > 0:

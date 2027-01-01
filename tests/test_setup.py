@@ -199,9 +199,9 @@ class SettingsTests(SetupCase):
 
     async def test_new_undercut_changes_suggested_prices_but_not_typed_ones(self):
         seller = await self.load(*["down"] * 3, "enter", "down", "enter", "esc")
-        seller.prefetch_next_item()
-        await seller._prefetch_task
-        first, second = seller.items
+        seller.load_ahead()
+        await seller._ahead_task
+        first, second, *_ = seller.items
         self.assertEqual((first.price_to_sell, second.price_to_sell), (100, 100))
         second.price_to_sell = 150
         await self.open()

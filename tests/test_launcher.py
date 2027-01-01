@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-LAUNCHER = ROOT / "AutoSeller.bat"
+LAUNCHER = ROOT / "auto-seller.bat"
 
 
 class LauncherTests(unittest.TestCase):

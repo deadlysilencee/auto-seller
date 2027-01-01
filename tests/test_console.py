@@ -98,16 +98,27 @@ class ConsoleTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("日本", console.output[-1])
 
     async def test_blank_lines_give_way_before_the_header(self):
-        console = FakeConsole(lines=8)
+        console = FakeConsole()
         shown = []
         console._find_buttons = lambda lines: shown.append(["".join(text for text, *_ in line) for line in lines]) or {}
-        view = [[], [("Header", "")], [], [("Card", "")], []]
-        with console.screen(lambda size: list(view)):
-            for height in (8, 5, 3, 2):
+
+        def draw(*heights):
+            shown.clear()
+            for height in heights:
                 console.dimensions = os.terminal_size((80, height))
                 console.draw()
-        self.assertEqual(shown, [["", "Header", "", "Card", "", ""], ["Header", "", "Card", "", ""],
-                                 ["Header", "Card", ""], ["Card", ""]])
+            return shown
+        view = [[], [("Header", "")], [], [("Card", "")], []]
+        menu = [[("Question", "")], [], [("Answer", "")], [], [("Hint", "")]]
+        with console.screen(lambda size: list(view)):
+            self.assertEqual(draw(8, 5, 3, 2), [
+                ["", "Header", "", "Card", "", ""], ["Header", "", "Card", "", ""], ["Header", "Card", ""], ["Header", "Card"]])
+            with console._replacing(console._bodies, lambda: list(menu)):
+                self.assertEqual(draw(8, 7, 6, 5, 4), [
+                    ["Header", "Card", "", "Question", "", "Answer", "", "Hint"],
+                    ["Header", "Card", "", "Question", "", "Answer", "Hint"],
+                    ["Header", "Card", "", "Question", "Answer", "Hint"],
+                    ["Header", "Card", "Question", "Answer", "Hint"], ["Card", "Question", "Answer", "Hint"]])
 
     async def test_held_enter_does_not_confirm_the_next_menu(self):
         console = FakeConsole("enter", "enter")

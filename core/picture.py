@@ -1,9 +1,14 @@
 """Draws item thumbnails in the console: as real pixels where the terminal can show them, otherwise with block characters."""
+import asyncio
+import pickle
 import re
 import struct
+import subprocess
+import sys
 import zlib
 from collections import Counter
 from itertools import accumulate
+from pathlib import Path
 from typing import NamedTuple
 
 MAX_SIDE = 1024
@@ -268,3 +273,29 @@ def render(data, columns, lines, graphics=None, blocks=BLOCKS):
         return [[(" " * columns, "")] for _ in range(lines)]
     source = width, rows, size, box
     return _draw_pixels(source, columns, lines, graphics) if graphics else _draw_blocks(source, columns, lines, blocks)
+
+
+WORKER = f"""import pickle, sys
+sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})
+from core.picture import render
+data, sizes, options = pickle.load(sys.stdin.buffer)
+sys.stdout.buffer.write(pickle.dumps(render(data, *sizes, **options)))"""
+
+
+async def render_aside(data, *sizes, **options):
+    """Run `render` in its own process. A thread would share one processor core with the console and slow it down."""
+    try:
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", WORKER, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, NotImplementedError):  # No new processes here, so a slower console is better than no picture.
+        return await asyncio.to_thread(render, data, *sizes, **options)
+    try:
+        drawing, _ = await process.communicate(pickle.dumps((data, sizes, options)))
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    if process.returncode:
+        raise ValueError("The picture cannot be drawn")
+    return pickle.loads(drawing)

@@ -99,6 +99,36 @@ class DiscordPanelTests(SellerCase):
         await self.click(self.panel.refresh_button)
         self.assertEqual(self.panel.sell_button.label, "Sell for 499")
 
+    async def test_own_offer_kind_and_progress_are_shown(self):
+        market = Market(count=4)
+        market.copies[1][0].update(saleState="OnSale", price=300)
+        market.catalog = dict.fromkeys(market.copies, 290)
+        market.offers = {1: [("x", 290), ("1a", 300), ("y", 310)]}
+        with patch("main.PLACE_DELAY", 0):
+            seller = await self.open(market=market)
+            while seller._side_tasks:
+                await asyncio.sleep(0)
+        embed, fields = self.fields()
+        self.assertEqual(fields["Your lot"], "300 · #2, 10 above lowest")
+        self.assertTrue(embed.author.name.startswith("UGC Limited · "))
+        self.assertIn("Item 1 of 4 · 4 left", embed.footer.text)
+        await self.click(self.panel.skip_button)
+        await seller._advance_task
+        await self.panel.refresh()
+        embed, fields = self.fields()
+        self.assertEqual(fields["Your lot"], "Not on sale")
+        self.assertIn("▰▰▱▱▱▱▱▱▱▱ Item 2 of 4 · 3 left", embed.footer.text)
+
+    async def test_many_changes_at_once_redraw_the_panel_only_twice(self):
+        await self.open()
+        async def slow(**_):
+            await asyncio.sleep(0.01)
+        self.message.edit.side_effect = slow
+        await asyncio.gather(*(self.panel.refresh() for _ in range(10)))
+        self.assertEqual(self.message.edit.await_count, 2)
+        await self.panel.refresh()
+        self.assertEqual(self.message.edit.await_count, 3)
+
     async def test_price_dialog(self):
         seller = await self.open()
         opened = await self.click(self.panel.price_button)

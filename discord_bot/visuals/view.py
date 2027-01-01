@@ -28,6 +28,7 @@ class ControlPanel(View):
         self.days = PERIODS[0]
         self.closed = asyncio.Event()
         self._running = asyncio.Lock()
+        self._refresh_waiting = False
         self._chart_key = self._chart = None
 
     @property
@@ -45,8 +46,9 @@ class ControlPanel(View):
         self.message = await self.channel.send(embed=embed, files=files, view=self,
                                                content=self.client_message.author.mention)
         self.seller.control_panel = self
+        self._look_up_place()
         if not self.seller.advancing:
-            self.seller.prefetch_next_item()
+            self.seller.load_ahead()
 
     def stop(self):
         self.closed.set()
@@ -141,15 +143,18 @@ class ControlPanel(View):
         embed.add_field(name="Latest daily price", value=item.define_latest_sale())
         embed.add_field(name="Minimum price", value=item.display_value(item.price_floor))
         embed.add_field(name="Owned copies", value=str(len(item.collectibles)))
-        embed.add_field(name="On sale now", value=str(len(item.copies_on_sale)))
+        count, offer = len(item.copies_on_sale), item.describe_own_offer()
+        embed.add_field(name=f"Your {count} lots" if count > 1 else "Your lot", value=offer[0] if offer else "Not on sale")
         if listing:
             embed.add_field(name="Status", value=listing.summary[:1024], inline=False)
         elif item.id in self.seller.blacklist:
             embed.add_field(name="Status", value="Blacklisted", inline=False)
-        embed.set_author(name=item.creator_name, url=item.creator_link)
+        embed.set_author(name=f"{item.kind} · {item.creator_name}", url=item.creator_link)
         embed.set_thumbnail(url=item.thumbnail)
         checked = f" · prices from {item.quoted_at:%H:%M}" if item.quoted_at else ""
-        embed.set_footer(text=f"Item {self.index + 1} · {self.seller.pending_item_count} to check · "
+        total, left = self.seller.item_count, self.seller.left_count
+        filled = (total - left) * 10 // total
+        embed.set_footer(text=f"{'▰' * filled}{'▱' * (10 - filled)} Item {self.index + 1} of {total} · {left} left · "
                               f"{pending} pending{checked}")
         return embed
 
@@ -161,7 +166,12 @@ class ControlPanel(View):
             return discord.Color.red()
         return discord.Color.gold() if listing.pending or listing.cancelled else discord.Color.green()
 
+    def _look_up_place(self):
+        if self.item:
+            self.seller.look_up_place(self.item)
+
     async def _render(self):
+        self._look_up_place()
         try:
             embed, files = await self._content()
             await self.message.edit(embed=embed, attachments=files, view=self)
@@ -173,9 +183,19 @@ class ControlPanel(View):
             logger.exception("Could not update the Discord resale panel")
 
     async def refresh(self):
-        async with self._running:
+        # A redraw shows everything that has happened before it starts, so one waiting redraw is enough.
+        if self._refresh_waiting:
+            return
+        self._refresh_waiting = True
+        try:
+            await self._running.acquire()
+        finally:
+            self._refresh_waiting = False
+        try:
             if not self.closed.is_set():
                 await self._render()
+        finally:
+            self._running.release()
 
     async def report_listing(self, interaction, item, listing):
         if listing.error:

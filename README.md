@@ -1,11 +1,14 @@
-# AutoSeller
+# auto-seller
 
-Sells your Roblox Limiteds for you. AutoSeller checks the current offers, suggests a price and lists your copies for resale, from the console or from Discord.
+Sells your Roblox Limiteds for you. auto-seller checks the current offers, suggests a price and lists your copies for resale, from the console or from Discord.
 
-![AutoSeller console](docs/console.png)
+![auto-seller console](docs/console.png)
 
 ## Features
 
+- The next items and their pictures load in advance, so after Sell the next one opens at once. Listings run in a queue, and a bar shows how many items are left.
+- Your own offer on each item: its price, whether it comes first, and how far it is from the lowest one.
+- Labels for Limited and UGC Limited items.
 - Price suggestions based on the lowest offer and the average price. It never undercuts your own listing.
 - Price and sales chart for 180, 90 or 30 days. Rare price jumps are marked with ▲ and do not flatten the chart.
 - Setup, settings and activity right in the console. You do not have to edit any file.
@@ -23,7 +26,7 @@ You need [Python 3.11 or newer](https://www.python.org/downloads/). Download the
 git clone https://github.com/deadlysilencee/auto-seller.git
 ```
 
-**Windows:** double-click `AutoSeller.bat`. The first time it installs the packages it needs. It opens Windows Terminal if you have it.
+**Windows:** double-click `auto-seller.bat`. The first time it installs the packages it needs. It opens Windows Terminal if you have it.
 
 **Other systems**, or if you prefer the command line:
 
@@ -35,7 +38,7 @@ python main.py
 
 The first start asks for everything step by step:
 
-1. Your `.ROBLOSECURITY` cookie. AutoSeller checks it and shows the account.
+1. Your `.ROBLOSECURITY` cookie. auto-seller checks it and shows the account.
 2. The setup key of your authenticator app, which is required. See [Two-step verification](#two-step-verification).
 3. How to sell, how far to go below the lowest offer, and whether you want a Discord panel.
 
@@ -65,11 +68,11 @@ The picture is sharp in terminals that support Sixel, such as Windows Terminal 1
 
 ## Settings
 
-Press S to change settings in the console. They are saved at once, and AutoSeller tells you if it has to start again. You can also edit `config.json` yourself. The main options in `Auto_Sell`:
+Press S to change settings in the console. They are saved at once, and auto-seller tells you if it has to start again. You can also edit `config.json` yourself. The main options in `Auto_Sell`:
 
 | Setting | Meaning |
 | --- | --- |
-| `Ask_Before_Sell` | `true`: you confirm each item. `false`: AutoSeller sells everything by itself |
+| `Ask_Before_Sell` | `true`: you confirm each item. `false`: auto-seller sells everything by itself |
 | `Under_Cut` | How far to go below the lowest offer: `percent` or `robux` |
 | `Keep_Copy` | How many copies of each item to keep |
 | `Keep_Serials` | Keep copies with a serial number up to this one |
@@ -82,13 +85,13 @@ Press S to change settings in the console. They are saved at once, and AutoSelle
 
 ## Two-step verification
 
-Roblox asks for a code when you sell, so AutoSeller works only with an authenticator app. Codes by email are not supported.
+Roblox asks for a code when you sell, so auto-seller works only with an authenticator app. Codes by email are not supported.
 
 1. In the Roblox security settings, turn on Authenticator App and copy the setup key.
-2. Add the key to your app, and paste it into AutoSeller.
-3. AutoSeller shows the current code. Compare it with your app.
+2. Add the key to your app, and paste it into auto-seller.
+3. auto-seller shows the current code. Compare it with your app.
 
-AutoSeller also checks that the app is turned on for the account. It does not solve CAPTCHAs.
+auto-seller also checks that the app is turned on for the account. It does not solve CAPTCHAs.
 
 ## Discord panel
 
@@ -98,7 +101,7 @@ AutoSeller also checks that the app is turned on for the account. It does not so
 
 ## Roblox cookie
 
-AutoSeller saves the new cookie whenever Roblox renews it. If the cookie expires, the console asks for another one and then continues where it stopped.
+auto-seller saves the new cookie whenever Roblox renews it. If the cookie expires, the console asks for another one and then continues where it stopped.
 
 In the settings you can also check the cookie, change the account, or get a fresh cookie from Roblox. A fresh cookie signs out your browser and all other devices.
 

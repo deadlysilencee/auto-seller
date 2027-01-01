@@ -40,7 +40,7 @@ class Auth:
         self.user_name = None
         self.csrf_token = None
         self._resume_at = {}
-        self._waiting_until = 0
+        self._waiting = {}
         self._confirm_lock = asyncio.Lock()
         self._cookie_lock = asyncio.Lock()
         self.session = ClientSession(
@@ -53,10 +53,10 @@ class Auth:
     async def close_session(self):
         await self.session.close()
 
-    @property
-    def quota_wait(self):
-        """Seconds until the latest request held back by a Roblox quota goes out, or 0."""
-        return max(0, self._waiting_until - monotonic())
+    def quota_wait(self, *methods):
+        """Seconds until the last request held back by a Roblox quota goes out, or 0. `methods` such as PATCH limit it."""
+        until = (time for (method, *_), time in self._waiting.items() if not methods or method in methods)
+        return max(0, max(until, default=0) - monotonic())
 
     @staticmethod
     def _reset_delay(headers):
@@ -203,7 +203,7 @@ class Auth:
         confirmation = {}
         while True:
             while (wait := self._resume_at.get(bucket, 0) - monotonic()) > 0:
-                self._waiting_until = monotonic() + wait
+                self._waiting[bucket] = monotonic() + wait
                 if wait >= 2:
                     logger.warning("Waiting %.1f seconds for the Roblox %s quota", wait, bucket[-1])
                 await asyncio.sleep(wait)

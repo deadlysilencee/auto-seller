@@ -20,6 +20,12 @@ CHART_MIN_WIDTH, CHART_MAX_WIDTH = 36, 98
 CHART_MIN_ROWS, CHART_MAX_ROWS = 5, 12
 # Typing a price takes one key too few easily, so ask before selling far below the lowest offer.
 LOW_PRICE_RATIO = 0.7
+KIND_STYLES = {"UGC Limited": "\x1b[1;38;2;255;255;255;48;2;0;105;170m", "Limited": "\x1b[1;38;2;20;20;20;48;2;235;180;50m"}
+# Behind the label of the user's own offer.
+FIRST, NOT_FIRST = "\x1b[1;38;2;20;20;20;48;2;80;200;100m", "\x1b[1;38;2;20;20;20;48;2;240;150;60m"
+PROGRESS_MIN_WIDTH, PROGRESS_MAX_WIDTH = 10, 40
+# Dark enough to read as the empty part of the progress bar.
+EMPTY = "\x1b[38;2;65;65;65m"
 SCREEN_KEYS = {"a": "activity", "s": "settings"}
 
 
@@ -38,6 +44,7 @@ class ConsolePanel:
         self._field = None
         self._field_item = None
         self._planning = False
+        self._refreshing = False
         self._screens = {"activity": ActivityScreen(seller), "settings": SettingsScreen(seller)}
 
     @property
@@ -95,17 +102,47 @@ class ConsolePanel:
         return [*lines, [(jumps, JUMP), (" · ".join(["", *facts] if jumps else facts), DIM)]]
 
     def _card(self, item):
-        rows = [[(item.name, BOLD)], [(f"by {item.creator_name}", DIM)], [(item.link, DIM)], []]
+        rows = [[(item.name, BOLD)], [(f" {item.kind} ", KIND_STYLES[item.kind]), (f" by {item.creator_name}", DIM)],
+                [(item.link, DIM)], []]
         for name, value in (
             ("Lowest offer", item.define_lowest_resale_price()),
             ("Average price (RAP)", item.define_recent_average_price()),
             ("Latest daily price", item.define_latest_sale()),
             ("Minimum price", item.display_value(item.price_floor)),
             ("Owned copies", str(len(item.collectibles))),
-            ("On sale now", str(len(item.copies_on_sale))),
         ):
             rows.append([(f"{name:<20}", DIM), (f"{value:>9}", BOLD)])
+        if offer := item.describe_own_offer():
+            text, first = offer
+            count = len(item.copies_on_sale)
+            rows.append([(f" Your {f'{count} lots' if count > 1 else 'lot'} ", FIRST if first else NOT_FIRST),
+                         (f" {text}", BOLD)])
+        else:
+            rows.append([(f"{'Your lot':<18}not on sale", DIM)])
+        if item.quoted_at:
+            rows[4].append((f"  at {item.quoted_at:%H:%M:%S}", DIM))
         return rows
+
+    def _progress(self, size, item):
+        """Show how far the run has got: a bar with the listed, queued, skipped and remaining items, and the numbers."""
+        seller = self.seller
+        total, left, queued = seller.item_count, seller.left_count, seller.pending_listings
+        listed = sum(1 for listing in seller.listings.values() if listing.count and not listing.pending)
+        text = [(f"Item {self.page + 1} of {total} · " if item else "", DIM), (f"{left} left", BOLD), (" · ", DIM),
+                (f"listed so far: {seller.total_sold}", GREEN)]
+        if queued:
+            text.append((f" · {queued} in the queue", ACCENT))
+        if size is None:
+            return [("  ", ""), *text]
+        room = size.columns - 5 - sum(len(part) for part, _ in text)
+        width = min(PROGRESS_MAX_WIDTH, max(PROGRESS_MIN_WIDTH, room))
+        parts, used = [], 0
+        for count, style in ((listed, GREEN), (queued, ACCENT), (total - left - listed - queued, DIM)):
+            # Even one item is visible, and the bar is full only at the end.
+            length = min(max(1, round(count / total * width)), width - used - (1 if left else 0)) if count > 0 else 0
+            parts.append(("━" * length, style))
+            used += length
+        return [("  ", ""), *parts, ("━" * (width - used), EMPTY if left else DIM), ("  ", ""), *text]
 
     def _layout(self, item, size):
         """Place the picture, the facts and the chart next to each other as far as the window allows."""
@@ -146,21 +183,18 @@ class ConsolePanel:
                    f"Undercut {seller.under_cut_amount}{percent}", DIM)]]
         if seller.cookie_expired:
             lines += [[], [("  ! Roblox cookie expired. Paste a new one into Cookie in config.json and save it", YELLOW)]]
-        if (wait := seller.auth.quota_wait) >= 1:
+        # Loading in advance may also have to wait, but nobody notices that. Only PATCH requests list items.
+        loading = seller.advancing or self._planning or self._refreshing or not seller.items
+        if (wait := seller.auth.quota_wait(*(() if loading else ("PATCH",)))) >= 1:
             lines += [[(f"  Roblox allows no more requests for now. Going on by itself in {wait:.0f} s", YELLOW)]]
         if not seller.items:
             return [[], *([(f"  {row}", ACCENT)] for row in TITLE.splitlines()), *lines]
-        queue = [(f" · {seller.pending_listings} in the queue", ACCENT)] if seller.pending_listings else []
-        total = (f"listed so far: {seller.total_sold}", DIM)
         item = seller.current if seller.auto_sell and not seller.done else self.item
         if item is None or self._planning:
-            return [*lines, [], [("  ", ""), total, *queue]]
+            return [*lines, [], self._progress(size, None)]
         status = self._status(item)
-        checked = f" · prices from {item.quoted_at:%H:%M:%S}" if item.quoted_at else ""
         return [*lines, [], *([("  ", ""), *line] for line in self._layout(item, size)), [],
-                *([[status]] if status else []),
-                [(f"  Item {self.page + 1} · {seller.pending_item_count} left to check · ", DIM), total, *queue,
-                 (checked, DIM)]]
+                *([[status]] if status else []), self._progress(size, item)]
 
     # What the user can do
 
@@ -217,6 +251,8 @@ class ConsolePanel:
         return [*options, *self._screen_options]
 
     async def _report(self, item, listing):
+        if self.console.live and item is self.item:
+            self.seller.look_up_place(item)
         if self.seller.control_panel:
             await self.seller.control_panel.refresh()
 
@@ -317,8 +353,12 @@ class ConsolePanel:
         elif choice == "stop":
             seller.stop_queue()
         elif choice == "refresh":
-            with self.console.busy("Checking prices"):
-                await seller.refresh_item(item)
+            self._refreshing = True
+            try:
+                with self.console.busy("Checking prices"):
+                    await seller.refresh_item(item)
+            finally:
+                self._refreshing = False
             self._field = None
         elif choice == "unlist":
             with self.console.busy(f"Taking {item.name} off sale"):
@@ -334,6 +374,8 @@ class ConsolePanel:
         if self.page < seller.last_page:
             browse["right"] = "right"
         if self.item:
+            if self.console.live:
+                seller.look_up_place(self.item)
             return await self.console.choose(
                 f"What do you want to do with {self.item.name}?", lambda item=self.item: self._menu(item), field=self._usable_field,
                 keys={**browse, "p": self._next_period}, until=changed if self.index is None else None)
@@ -342,8 +384,11 @@ class ConsolePanel:
         if seller.advance_error:
             return await self.console.choose(f"Could not load the next item: {seller.advance_error}", [
                 Option("reload", "Try again"), Option("quit", "Exit")], keys=browse, until=changed)
-        with self.console.busy("Loading the next item"):
-            await asyncio.wait([seller._advance_task])
+        # Usually the next item is ready, so do not let the screen flicker.
+        done, _ = await asyncio.wait([seller._advance_task], timeout=0.05)
+        if not done:
+            with self.console.busy("Loading the next item"):
+                await asyncio.wait([seller._advance_task])
         return None
 
     def _usable_field(self):

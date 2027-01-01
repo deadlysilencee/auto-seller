@@ -12,7 +12,7 @@ import aiohttp
 from core.console_panel import PICTURE_HEIGHT, PICTURE_MIN_COLUMNS, PICTURE_MIN_LINES, PICTURE_WIDTH
 from core.instances import Item
 from core.console import HOVER, Click, ask_graphics, parse_graphics, parse_input
-from core.picture import BASIC_BLOCKS, Graphics, Pixels, decode_png, render
+from core.picture import BASIC_BLOCKS, Graphics, Pixels, decode_png, render, render_aside
 from main import AutoSeller
 from tests.test_console import FakeConsole
 
@@ -138,6 +138,29 @@ class PictureTests(unittest.TestCase):
                 decode_png(data)
 
 
+class ProcessTests(unittest.IsolatedAsyncioTestCase):
+    png = make_png([[(255, x * 5, 0, 255) for x in range(40)]] * 40)
+
+    async def test_picture_from_another_process_is_the_same(self):
+        for options in ({"blocks": BASIC_BLOCKS}, {"graphics": Graphics(10, 20, (12, 12, 12))}):
+            with self.subTest(options):
+                self.assertEqual(await render_aside(self.png, 10, 5, **options), render(self.png, 10, 5, **options))
+        with self.assertRaises(ValueError):
+            await render_aside(b"<html>", 10, 5)
+
+    async def test_picture_is_drawn_here_when_no_process_can_start(self):
+        with patch("asyncio.create_subprocess_exec", side_effect=PermissionError):
+            self.assertEqual(await render_aside(self.png, 10, 5), render(self.png, 10, 5))
+
+    async def test_closing_stops_the_process(self):
+        process = Mock(returncode=None, communicate=AsyncMock(side_effect=asyncio.CancelledError), wait=AsyncMock())
+        with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=process)):
+            with self.assertRaises(asyncio.CancelledError):
+                await render_aside(self.png, 10, 5)
+        process.kill.assert_called_once_with()
+        process.wait.assert_awaited_once_with()
+
+
 class CardTests(unittest.IsolatedAsyncioTestCase):
     def make_seller(self, *, columns=100, lines=40):
         seller = AutoSeller({"Cookie": "secret"}, set(), set(), FakeConsole(columns=columns, lines=lines))
@@ -155,7 +178,7 @@ class CardTests(unittest.IsolatedAsyncioTestCase):
         return Mock(return_value=Mock(__aenter__=AsyncMock(return_value=response), __aexit__=AsyncMock(return_value=None)))
 
     async def test_picture_is_loaded_without_the_cookie_and_shown_beside_the_prices(self):
-        seller, item = self.make_seller()
+        seller, item = self.make_seller(columns=PICTURE_MIN_COLUMNS)
         seller.auth.session.get = get = self.reply(make_png([[(255, 0, 0, 255)] * 8] * 8))
         await seller._load_picture(item)
         get.assert_called_once_with(CDN)
