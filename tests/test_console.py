@@ -60,9 +60,10 @@ class ConsoleTests(unittest.IsolatedAsyncioTestCase):
         console = FakeConsole(*events)
         return await asyncio.wait_for(console.choose("Pick", options, **settings), 2), console
 
-    async def test_arrows_wrap_and_skip_disabled_options(self):
-        for keys, expected in ((["enter"], "a"), (["down", "enter"], "c"), (["up", "enter"], "c"),
-                               (["down", "down", "enter"], "a"), (["wheeldown", "x", "2", "enter"], "c")):
+    async def test_arrows_skip_disabled_options_and_stop_at_the_ends(self):
+        for keys, expected in ((["enter"], "a"), (["down", "enter"], "c"), (["up", "enter"], "a"),
+                               (["down", "down", "enter"], "c"), (["down", "up", "up", "enter"], "a"),
+                               (["wheelup", "enter"], "a"), (["wheeldown", "wheeldown", "x", "2", "enter"], "c")):
             with self.subTest(keys=keys):
                 self.assertEqual((await self.choose(*keys))[0], expected)
 
@@ -193,6 +194,68 @@ class ConsoleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((answer, field.number), ("a", 120))
         self.assertIn("837", "".join(console.output))
 
+    async def test_up_arrow_leads_to_the_suggested_prices(self):
+        presets = [("Average", 900), ("Lowest", 500), ("Minimum", 95)]
+        for keys, expected in (
+                (["up", "right", "enter", "enter"], ("a", 95)), (["up", "left", "down", "enter"], ("a", 900)),
+                (["up", "left", "left", "left", "enter", "enter"], ("a", 900)),  # It stops at the ends.
+                (["up", "right", "right", "left", "up", "enter", "down", "enter"], ("c", 500)),
+                (["6", "0", "0", "up", "left", "enter", "enter"], ("a", 900)),  # 600 is between 900 and 500.
+                (["6", "0", "0", "up", "right", "enter", "enter"], ("a", 500)),
+                (["backspace"] * 3 + ["up", "right", "enter", "enter"], ("a", 95)),
+                (["up", "right", "7", "0", "0", "enter"], ("a", 700)),  # Typing a price leaves the suggestions.
+                (["up", "left", "esc", "enter"], ("a", 500)), (["up", "esc", "left"], ("earlier", 500)),
+                (["up", "+", "left", "enter", "enter"], ("a", 900)),
+                (["down", "up", "left"], ("earlier", 500)), (["up", "down", "right"], ("next", 500)),
+                (["up", Mouse("click", 4, 1)], ("earlier", 500)), (["up", Mouse("click", 4, 8)], ("c", 500))):
+            with self.subTest(keys=keys):
+                field = NumberField("Price", 500, 95, presets=presets)
+                answer, console = await self.choose(*keys, field=field, keys={"left": "earlier", "right": "next"})
+                self.assertEqual((answer, field.number), expected)
+
+    async def test_chosen_price_is_marked_in_place_of_the_option(self):
+        shown = []
+        console = FakeConsole()
+
+        def look():
+            console.draw()
+            shown.append("".join(console._last_lines))
+        field = NumberField("Price", 500, 95, presets=[("Lowest", 500), ("Minimum", 95)])
+        console.terminal.events[:] = [look, "up", look, "right", look, "enter", look, "enter"]
+        await asyncio.wait_for(console.choose("Pick", OPTIONS, field=field), 2)
+        marked = [[name for name in ("Lowest 500", "Minimum 95") if f"{HOVER} {name}" in screen] for screen in shown]
+        self.assertEqual(marked, [[], ["Lowest 500"], ["Minimum 95"], []])
+        self.assertEqual([f"{BOLD}First" in screen for screen in shown], [True, False, False, True])
+        self.assertEqual(["↑ suggested prices" in screen for screen in shown], [True, False, False, True])
+        self.assertEqual(["←→ choose a price" in screen for screen in shown], [False, True, True, False])
+
+    async def test_held_enter_does_not_sell_right_after_choosing_a_price(self):
+        console = FakeConsole()
+        field = NumberField("Price", 500, 95, presets=[("Lowest", 500), ("Minimum", 95)])
+        with patch("core.console.live.SETTLE_SECONDS", 0.2):
+            task = asyncio.create_task(console.choose("Pick", OPTIONS, field=field))
+            await asyncio.sleep(0.3)
+            console.terminal.events[:] = ["up", "right", "enter", "enter", "enter"]
+            await asyncio.sleep(0.15)
+            self.assertEqual((task.done(), field.picking, console.terminal.events), (False, False, []))
+            await asyncio.sleep(0.3)
+            console.terminal.events[:] = ["enter"]
+            self.assertEqual(await asyncio.wait_for(task, 2), "a")
+
+    async def test_price_that_becomes_fixed_gives_the_arrows_back_to_the_menu(self):
+        fields = [NumberField("Price", 500, 95, presets=[("Lowest", 500), ("Minimum", 95)])]
+        console = FakeConsole()
+
+        def fix():
+            fields.clear()
+            console.draw()
+        console.terminal.events[:] = ["up", fix, "left"]
+        self.assertEqual(await asyncio.wait_for(console.choose(
+            "Pick", OPTIONS, field=lambda: fields[0] if fields else None, keys={"left": "earlier"}), 2), "earlier")
+        for field in (NumberField("How many", 5, 1), TextField("Name")):  # There is nothing to choose from.
+            self.assertEqual((await self.choose("up", "down", "enter", field=field))[0], "c")
+            self.assertFalse(field.picking)
+
     def test_number_field_editing(self):
         source = [837]
         field = NumberField("Price", lambda: source[0], 95, 2000, presets=[("Lowest", 881), ("Minimum", 95)])
@@ -231,7 +294,7 @@ class ConsoleTests(unittest.IsolatedAsyncioTestCase):
         picked = []
         options = [Option(partial(picked.append, number), f"Row {number}") for number in range(60)]
         options.append(Option("done", "Done"))
-        answer, console = await self.choose("down", "enter", "up", "up", "enter", options=options)
+        answer, console = await self.choose("down", "enter", *["down"] * 70, "enter", options=options)
         self.assertEqual((answer, picked), ("done", [1]))
         self.assertIn("more", "".join(console.output))
 

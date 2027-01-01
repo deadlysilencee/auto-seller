@@ -54,6 +54,7 @@ The answers are saved to `config.json`.
 | Mouse, or ↑ ↓ and Enter | Choose an action |
 | Digits | Type a price |
 | `+` `-`, PgUp PgDn, mouse wheel | Change the price by 1 or 10 |
+| ↑ from the first action, then ← → | Choose a suggested price. Enter or ↓ goes back to the actions |
 | Tab | Go through the suggested prices |
 | ← → | Go to earlier items and back |
 | P | Change the chart period |

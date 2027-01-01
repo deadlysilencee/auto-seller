@@ -322,13 +322,20 @@ class ConsoleSellingTests(SellerCase):
             self.assertIn(text, screen)
         self.assertIn("Listed 2 copies", self.printed)
 
-    async def test_very_low_price_needs_a_confirmation(self):
+    async def test_very_low_price_is_listed_without_a_question(self):
         market = Market(count=1)
         market.lowest[1] = 1000
-        self.make("1", "0", "0", "enter", "enter", "1", "0", "0", "enter", "down", "enter", "enter", "enter",
-                  market=market)
-        self.assertIn("The lowest offer is 1,000", await self.start())
+        self.make("1", "0", "0", "enter", "enter", "enter", market=market)
+        self.assertIn("900 below lowest", await self.start())
         self.assertEqual(self.market.changes, [("1a", 100)])
+
+    async def test_suggested_price_is_chosen_with_the_arrows_only(self):
+        self.make(market=Market(count=2))
+        self.console.terminal.events[:] = [
+            "up", "left", "left", self.expect("Sell for 150 Robux"), "enter", "enter", "up", "right",
+            self.expect("Sell for 95 Robux"), "down", "enter", self.wait_for_listings(), "enter", "enter"]
+        await self.start()
+        self.assertEqual(self.market.changes, [("1a", 150), ("2a", 95)])
 
     async def test_mouse_price_button_then_back_to_take_off_sale(self):
         self.make(market=Market(count=2))

@@ -377,7 +377,7 @@ class LiveConsole:
         """Return the chosen value, or None if the `until` event is set first. `start` is the value selected at first.
 
         `title`, `options` and `field` may be functions, so that the menu follows changes while it is open. Typed
-        numbers go to `field`. `keys` maps more keys, such as "left" or "p", to values. A value that is a function is called, and
+        numbers go to `field`, and the up arrow on the first option leads to its presets. `keys` maps more keys, such as "left" or "p", to values. A value that is a function is called, and
         the menu stays open.
         """
         keys = keys or {}
@@ -409,16 +409,17 @@ class LiveConsole:
             if text_input and self._can_paste:
                 lines[-1:] = [[], [("  ", ""), (" Paste (Ctrl+V) ", BUTTON, Click("key", "paste"))], []]
             for index, option in enumerate(shown[first:first + room], first):
-                active = index == selected
+                active = index == selected and not (number and number.picking)
                 style = DIM if not option.enabled else ACCENT + BOLD if active else ""
                 button = (Click("option", index),) if option.enabled else ()
                 lines.append([("  ", ""), ("❯ " if active else "  ", ACCENT, *button), (option.label, style, *button),
                               (f"  {option.hint} " if option.hint else " ", DIM, *button)])
+            picking = number and number.picking
             hints = help_text or " · ".join((
-                "↑↓ Enter or mouse",
-                *(("type or paste", "Esc clear") if text_input
-                  else ("type a number", "+ − adjust", "Tab suggestions") if number else ()),
-                *(("←→ browse",) if "left" in keys or "right" in keys else ()), "Ctrl+C exit"))
+                "←→ choose a price · Enter or ↓ back to the menu" if picking else "↑↓ Enter or mouse",
+                *(("type or paste", "Esc clear") if text_input else ("type a number", "+ − adjust") if number else ()),
+                *(("↑ suggested prices",) if number and number.presets and not picking else ()),
+                *(("←→ browse",) if not picking and ("left" in keys or "right" in keys) else ()), "Ctrl+C exit"))
             hidden = len(shown) - room
             return [*lines, [(f"    {hidden} more", DIM)] if hidden > 0 else [], [(f"  {hints}", DIM)]]
 
@@ -428,28 +429,41 @@ class LiveConsole:
             if number:
                 number.select()
             while event := await self._next_input(until):
+                # Checked before buttons become keys, because "Earlier" and "Next" always change the page.
+                picked = {"left": -1, "right": 1}.get(event) if number and number.picking else None
                 if isinstance(event, Click) and event.kind == "key":
                     event = event.value
-                if event == "paste":
+                if picked:
+                    number.pick(picked)
+                elif event == "paste":
                     if text_input and self._can_paste:
                         number.insert(self.terminal.clipboard())
                 elif isinstance(event, Click) and event.kind == "number":
                     number.set(event.value)
-                    selected = 0
+                    selected, number.picking = 0, False
+                elif event == "enter" and number and number.picking:
+                    # A held Enter must not go on to press the option.
+                    selected, number.picking, settled_at = 0, False, monotonic() + SETTLE_SECONDS
                 elif event == "enter" or isinstance(event, Click):
                     if monotonic() < settled_at:
                         settled_at = monotonic() + SETTLE_SECONDS
                         continue
                     selected = selected if event == "enter" else event.value
+                    if number:
+                        number.picking = False
                     if shown[selected].enabled:
                         if not callable(shown[selected].value):
                             return shown[selected].value
                         shown[selected].value()
                 elif event in ("up", "down") or (event in ("wheelup", "wheeldown") and not number):
                     step = -1 if event in ("up", "wheelup") else 1
-                    enabled = [index for index, option in enumerate(shown) if option.enabled] or [selected]
-                    ahead = [index for index in enabled if (index - selected) * step > 0]
-                    selected = ahead[0 if step > 0 else -1] if ahead else enabled[0 if step > 0 else -1]
+                    ahead = [index for index, option in enumerate(shown) if option.enabled and (index - selected) * step > 0]
+                    if number and number.picking:
+                        number.picking = step < 0
+                    elif ahead:
+                        selected = ahead[0 if step > 0 else -1]
+                    elif step < 0 and number and number.presets:
+                        number.picking = True
                 elif number and number.handle(event):
                     # Enter after typing a number must use that number, not another selected action.
                     selected = 0

@@ -99,6 +99,7 @@ class SetupCase(unittest.IsolatedAsyncioTestCase):
         return json.loads(self.path.read_text(encoding="utf-8"))
 
 
+EXIT = (*["down"] * 9, "enter")  # The last option of a menu. The arrow stops there.
 READY = {"Cookie": COOKIE, "Authenticator_2FA": {"Secret": SECRET}, "Auto_Sell": {"Under_Cut": {"Type": "robux", "Value": 1}}}
 
 
@@ -107,7 +108,7 @@ class FirstStartTests(SetupCase):
         self.make(self.paste(f'".ROBLOSECURITY={COOKIE}; other=1"\n'), "enter",
                   self.paste(SECRET), "enter", "enter",  # the key, then "the codes match"
                   "enter", "down", "down", "enter", "enter",  # ask about every item, 1 Robux below, no Discord
-                  "up", "enter")  # the item menu: Exit
+                  *EXIT)  # the item menu: Exit
         self.assertFalse(self.path.exists())
         self.assertFalse(await self.run_program())
         saved = self.saved
@@ -125,7 +126,7 @@ class FirstStartTests(SetupCase):
         self.market.offline = 1
         self.make(self.paste(COOKIE), "enter", self.paste(DEAD), "enter", self.paste(COOKIE), "enter",
                   self.paste("123456"), "enter", "esc", self.paste(SECRET), "enter", "down", "enter",
-                  self.paste(SECRET), "enter", "enter", "enter", "enter", "enter", "up", "enter")
+                  self.paste(SECRET), "enter", "enter", "enter", "enter", "enter", *EXIT)
         await self.run_program()
         for text in ("Could not check the cookie", "Roblox rejected this cookie", "not a whole setup key", "did not match"):
             self.assertIn(text, self.screen)
@@ -139,14 +140,14 @@ class FirstStartTests(SetupCase):
         self.assertFalse(any("/inventory" in url for url in self.market.calls))
 
     async def test_only_the_missing_key_is_asked_later(self):
-        self.make(self.paste(SECRET), "enter", "enter", "up", "enter", config={**READY, "Authenticator_2FA": {"Secret": "1"}})
+        self.make(self.paste(SECRET), "enter", "enter", *EXIT, config={**READY, "Authenticator_2FA": {"Secret": "1"}})
         await self.run_program()
         self.assertEqual(self.saved["Authenticator_2FA"]["Secret"], SECRET)
         self.assertNotIn("Step", self.screen)
 
     async def test_account_without_the_app_cannot_start(self):
         self.market.authenticator = [False, False, True]
-        self.make("enter", "enter", "up", "enter", config=READY)
+        self.make("enter", "enter", *EXIT, config=READY)
         await self.run_program()
         self.assertIn("Authenticator App is off for this Roblox account", self.screen)
         calls = self.market.calls
@@ -154,14 +155,14 @@ class FirstStartTests(SetupCase):
         self.assertEqual(sum(url.endswith("/configuration") for url in calls), 3)
         self.market.authenticator = [False]
         self.market.calls.clear()
-        self.make("up", "enter", config=READY)
+        self.make(*EXIT, config=READY)
         with self.assertRaises(ConsoleExit):
             await self.run_program()
         self.assertFalse(any("/inventory" in url for url in self.market.calls))
 
     async def test_broken_setting_opens_the_settings(self):
         config = {**READY, "Webhook": {"OnSale": {"Enabled": True, "Url": "https://example.com"}}}
-        self.make("enter", *["down"] * 13, "enter", "enter", "esc", "enter", "up", "enter", config=config)
+        self.make("enter", *["down"] * 13, "enter", "enter", "esc", "enter", *EXIT, config=config)
         with patch("core.config.is_webhook_exists", AsyncMock(return_value=False)):
             await self.run_program()
         self.assertIn("Could not verify the OnSale", self.screen)
@@ -270,7 +271,7 @@ class SettingsTests(SetupCase):
             self.assertIn(text, self.screen)
 
     async def test_menu_keys_open_the_screens(self):
-        self.make("a", "esc", "s", "esc", "up", "enter", config=READY)
+        self.make("a", "esc", "s", "esc", *EXIT, config=READY)
         self.assertFalse(await self.run_program())
         self.assertIn("Messages of this run", self.screen)
         self.assertIn("What do you want to change?", self.screen)

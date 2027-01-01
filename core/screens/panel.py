@@ -18,8 +18,6 @@ CARD_WIDTH = 48
 CHART_MIN_WIDTH, CHART_MAX_WIDTH = 36, 98
 # Rows for the price line. Around it are four more: the heading, the dates, the sales and the facts.
 CHART_MIN_ROWS, CHART_MAX_ROWS = 5, 30
-# Typing a price takes one key too few easily, so ask before selling far below the lowest offer.
-LOW_PRICE_RATIO = 0.7
 KIND_STYLES = {"UGC Limited": "\x1b[1;38;2;255;255;255;48;2;0;105;170m", "Limited": "\x1b[1;38;2;20;20;20;48;2;235;180;50m"}
 # Behind the label of the user's own offer.
 FIRST, NOT_FIRST = "\x1b[1;38;2;20;20;20;48;2;80;200;100m", "\x1b[1;38;2;20;20;20;48;2;240;150;60m"
@@ -316,12 +314,6 @@ class ConsolePanel:
         return None if answer == "stay" else "quit"
 
     async def _sell(self, item):
-        number, lowest = self.field.number, item.lowest_resale_price
-        if self.console.live and lowest and number < lowest * LOW_PRICE_RATIO:
-            if await self.console.choose(f"Sell for {number:,} Robux? The lowest offer is {lowest:,}", [
-                Option("no", "No, change the price"), Option("yes", f"Yes, sell for {number:,}")], keys={"esc": "no"},
-            ) != "yes":
-                return
         await self._save_price(item)
         if await self.seller.apply_action(item, "sell", report=self._report):
             self._after(item)
