@@ -1,0 +1,44 @@
+{
+    "Cookie": "",
+    "Email_2FA": {
+        "Enabled": false,
+        "Email": "",
+        "App_Password": "",
+        "IMAP_Server": "imap.gmail.com"
+    },
+    "Authenticator_2FA": {
+        "Enabled": false,
+        "Secret": ""
+    },
+    "Discord_Rich_Presence": true,
+    "Discord_Bot": {
+        "Enabled": false,
+        "Token": "",
+        "Prefix": "!",
+        "Owner_IDs": []
+    },
+    "Webhook": {
+        "OnSale": {
+            "Enabled": false,
+            "Url": ""
+        },
+        "OnBuy": {
+            "Enabled": false,
+            "Url": ""
+        },
+        "User_To_Ping": 0
+    },
+    "Auto_Sell": {
+        "Ask_Before_Sell": true,
+        "Save_Progress": true,
+        "Skip_OnSale": false,
+        "Skip_If_Cheapest": false,
+        "Keep_Serials": 0,
+        "Keep_Copy": 0,
+        "Creators_Blacklist": [],
+        "Under_Cut": {
+            "Type": "percent",
+            "Value": 5
+        }
+    }
+}

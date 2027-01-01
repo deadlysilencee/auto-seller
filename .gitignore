@@ -4,3 +4,8 @@ venv/
 *.pyc
 *.pyo
 *.bak
+
+# Personal files
+config.json
+blacklist/seen.json
+blacklist/blacklist.json
