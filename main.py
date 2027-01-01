@@ -9,6 +9,7 @@ from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from time import monotonic
 from urllib.parse import urlsplit
 
 try:
@@ -82,6 +83,10 @@ class AutoSeller(ConfigLoader):
     items_ahead = 40
     items_at_once = 4
     pictures_at_once = 3
+    # Seconds before loading the inventory is tried again.
+    inventory_retries = 5, 30
+    # Roblox allows ten requests for details of 100 items.
+    batches_a_minute = 8
 
     def __init__(self, config, blacklist, seen, console=None, config_file=None):
         super().__init__(config)
@@ -102,6 +107,10 @@ class AutoSeller(ConfigLoader):
         self.seen = seen
         self._items = {}
         self._pending_items = deque()
+        self._inventory_task = None
+        self._checked = set()
+        self._found = asyncio.Event()
+        self.inventory_loading = False
         self._advance_pending = False
         self.advance_error = None
         self._advance_task = None
@@ -147,15 +156,19 @@ class AutoSeller(ConfigLoader):
         return len(self._items) + len(self._pending_items)
 
     @property
+    def checked_count(self):
+        """How many things in the inventory have been looked at."""
+        return len(self._checked)
+
+    @property
+    def shown_total(self):
+        return f"{self.item_count}{'+' if self.inventory_loading else ''}"
+
+    @property
     def left_count(self):
         """How many items still wait for a decision, with the current one."""
         ahead = self.items[self.last_page:]
         return len(self._pending_items) + sum(item.id not in self.listings for item in ahead)
-
-    @property
-    def ready_count(self):
-        """How many items after the current one are loaded."""
-        return sum(item.id not in self.listings for item in self.items[self.current_index + 1:])
 
     @property
     def advancing(self):
@@ -203,10 +216,61 @@ class AutoSeller(ConfigLoader):
         return self._items.get(asset_id)
 
     async def _load_items(self):
+        """Open the first item. The rest of the inventory loads in the background."""
         Display.info("Loading inventory")
-        ids = await get_user_inventory(self.auth)
-        ids = [asset_id for asset_id in ids if asset_id not in self.blacklist
-               and not (self.save_progress and asset_id in self.seen)]
+        self.inventory_loading, self._checked = True, set()
+        self._inventory_task = asyncio.create_task(self._load_inventory())
+        await self._load_next_eligible_item()
+        if not self.items:
+            await self._inventory_task  # Raises the error if that is why there are no items.
+        self.loaded_time = datetime.now(timezone.utc)
+
+    async def _load_inventory(self):
+        try:
+            for delay in (*self.inventory_retries, None):
+                try:
+                    await self._find_items()
+                    break
+                except RobloxError as error:
+                    if delay is None or not self.item_count or isinstance(error, AccountError):
+                        raise
+                    Display.error(f"Could not load the whole inventory: {error}. Trying again in {delay} seconds")
+                await asyncio.sleep(delay)
+            Display.info(f"The inventory is loaded, {self.item_count} items to sell")
+        except Exception as error:
+            if not self.item_count:
+                raise
+            if not isinstance(error, RobloxError):
+                logger.exception("Could not load the inventory")
+            Display.error(f"Some items are missing, because the inventory did not load: {error or type(error).__name__}")
+        finally:
+            self.inventory_loading = False
+            self._found.set()
+
+    async def _find_items(self):
+        """Look through the inventory and add its items. After an error, go on with those not checked yet."""
+        waiting, starts = {}, deque(maxlen=self.batches_a_minute)
+        async for page in get_user_inventory(self.auth):
+            waiting.update((asset_id, None) for asset_id in page if asset_id not in self._checked)
+            # Full batches save requests, but the first item should open soon.
+            while len(waiting) >= 100 or (waiting and not self.item_count):
+                # Prices of the loaded items need the same quota. Nobody waits for this batch while there are more items.
+                while self._pending_items and len(starts) == starts.maxlen and (wait := starts[0] + 60 - monotonic()) > 0:
+                    await asyncio.sleep(min(wait, 1))
+                starts.append(monotonic())
+                await self._check_assets(list(islice(waiting, 100)), waiting)
+        if waiting:
+            await self._check_assets(list(waiting), waiting)
+
+    async def _check_assets(self, ids, waiting):
+        await self._add_items([asset_id for asset_id in ids if asset_id not in self.blacklist
+                               and not (self.save_progress and asset_id in self.seen)])
+        self._checked.update(ids)
+        for asset_id in ids:
+            del waiting[asset_id]
+
+    async def _add_items(self, ids):
+        """Add the limiteds among the assets that can be sold to the items still to be shown."""
         details = await get_items_details(ids, self.auth)
         limiteds = [item for item in details.values() if item.get("collectibleItemId")
                     and {"Collectible", "Limited", "LimitedUnique"}.intersection(item.get("itemRestrictions") or ())
@@ -219,17 +283,26 @@ class AutoSeller(ConfigLoader):
             item.price_book = self.price_book
             if self.console.live and (urlsplit(item.thumbnail).hostname or "").endswith(".rbxcdn.com"):
                 item.picture = []
+        self.price_book.remember(details[item.id] for item in candidates)
+        # Items that are loading now keep their places at the front.
+        loading = [item for item in self._pending_items if item.id in self._item_tasks]
+        others = [*(item for item in self._pending_items if item.id not in self._item_tasks), *candidates]
         key = {"name": "name", "creator": "creator_name", "price": "price"}[self.sort_items_by]
-        self._pending_items = deque(sorted(candidates, key=lambda item: (
-            getattr(item, key) is None, getattr(item, key), item.id)))
-        self.price_book.remember(details[item.id] for item in self._pending_items)
-        Display.info(f"Found {self.pending_item_count} resale candidates. Checking the first eligible item.")
+        others.sort(key=lambda item: (getattr(item, key) is None, getattr(item, key), item.id))
+        self._pending_items = deque([*loading, *others])
+        self.price_book.arrange(item.id for item in (*self.items, *self._pending_items))
+        self._found.set()
         self.load_pictures()
-        await self._load_next_eligible_item()
-        self.loaded_time = datetime.now(timezone.utc)
+
+    async def _wait_for_items(self):
+        """Return whether there is an item to load, after waiting for the inventory if necessary."""
+        while not self._pending_items and self.inventory_loading:
+            self._found.clear()
+            await self._found.wait()
+        return bool(self._pending_items)
 
     async def _load_next_eligible_item(self):
-        while self._pending_items:
+        while await self._wait_for_items():
             item = self._pending_items[0]
             try:
                 await self._start_loading(item)
@@ -261,7 +334,7 @@ class AutoSeller(ConfigLoader):
             self._presence_item = item
             try:
                 await self.rich_presence.update(
-                    state=f"Item {self.current_index + 1} of {self.item_count}",
+                    state=f"Item {self.current_index + 1} of {self.shown_total}",
                     details=f"Selling {item.name}", large_image=item.thumbnail,
                     buttons=[{"url": item.link, "label": "Selling Item"},
                              {"url": URL_REPOSITORY, "label": "AutoSeller"}],
@@ -406,7 +479,7 @@ class AutoSeller(ConfigLoader):
             self._closing = True
             self.cancel_all()
             try:
-                navigation = [task for task in (self._advance_task, self._ahead_task, self._prefetch_task,
+                navigation = [task for task in (self._inventory_task, self._advance_task, self._ahead_task, self._prefetch_task,
                                                 *self._item_tasks.values(), *self._side_tasks) if task]
                 for task in navigation:
                     task.cancel()

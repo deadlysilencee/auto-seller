@@ -28,6 +28,10 @@ class Market:
         self.lowest = dict.fromkeys(self.copies, 101)
         self.catalog = {}
         self.offers = {}
+        self.page_size = 1000
+        self.inventory_errors = []
+        self.next_pages = asyncio.Event()  # Holds back every inventory page but the first.
+        self.next_pages.set()
         self.calls = []
         self.errors = {}
         self.pause = asyncio.Event()
@@ -41,7 +45,14 @@ class Market:
         if url.endswith("/users/42/configuration"):
             return {"methods": [{"mediaType": 2, "enabled": True}]}
         if url.endswith("/inventory"):
-            return {"data": [{"assetId": number} for number in self.copies], "nextPageCursor": None}
+            start = int((params or {}).get("cursor", 0))
+            if start:
+                await self.next_pages.wait()
+                if self.inventory_errors:
+                    raise self.inventory_errors.pop()
+            numbers, end = list(self.copies), start + self.page_size
+            return {"data": [{"assetId": number} for number in numbers[start:end]],
+                    "nextPageCursor": str(end) if end < len(numbers) else None}
         if url.endswith("/catalog/items/details"):
             return {"data": [{"id": number, "name": f"Hat {number}", "collectibleItemId": f"item-{number}", "price": 10,
                               "creatorTargetId": 1, "totalQuantity": 1000, "unitsAvailableForConsumption": 100,
@@ -99,6 +110,10 @@ class SellerCase(unittest.IsolatedAsyncioTestCase):
 
     async def close(self):
         self.market.pause.set()
+        if self.seller._inventory_task:
+            self.seller._inventory_task.cancel()
+        self.seller.inventory_loading = False
+        self.seller._found.set()
         await asyncio.gather(*self.seller._listing_tasks, *filter(None, (self.seller._prefetch_task,)),
                              return_exceptions=True)
         await self.seller.auth.close_session()

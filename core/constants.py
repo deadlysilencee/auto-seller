@@ -1,6 +1,6 @@
 import re
 
-VERSION = "1.10.0"
+VERSION = "1.11.0"
 
 TITLE = r"""  ___        _        _____      _ _           
  / _ \      | |      /  ___|    | | |          

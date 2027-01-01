@@ -48,7 +48,7 @@ class MarketplaceFixture:
                 return {"data": [{"assetId": 22}, {"assetId": 11}], "nextPageCursor": None}
             return {"data": [{"assetId": 11}], "nextPageCursor": "more&items"}
         if url.endswith("/catalog/items/details"):
-            self.catalog_request = json["items"]
+            self.catalog_request += json["items"]
             return {"data": [
                 {"id": 22, "itemRestrictions": []},
                 {"id": 11, "name": "Example", "collectibleItemId": "item-a", "creatorTargetId": 5,
@@ -144,7 +144,10 @@ class SellingTests(unittest.IsolatedAsyncioTestCase):
             return await self.api.request(method, url, **kwargs)
 
         self.seller.auth.request = request
-        with patch("main.get_items_details", new=AsyncMock(return_value=details)), \
+        async def get_details(ids, auth):
+            return {asset_id: details[asset_id] for asset_id in ids}
+
+        with patch("main.get_items_details", new=get_details), \
              patch("main.get_resellable_ids", new=AsyncMock(return_value={11, 22})):
             await self.load()
 

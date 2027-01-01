@@ -3,6 +3,10 @@ rem Starts AutoSeller. Windows Terminal shows sharp pictures, so it is used if i
 title AutoSeller
 cd /d "%~dp0"
 
+rem Windows gives batch files no icon of their own, so make a shortcut that has one.
+set "LAUNCHER=%~f0"
+if exist assets\autoseller.ico if not exist AutoSeller.lnk powershell -NoProfile -Command "$q = [char]34; $link = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $PWD 'AutoSeller.lnk')); $link.TargetPath = $env:ComSpec; $link.Arguments = '/c ' + $q + $q + $env:LAUNCHER + $q + $q; $link.WorkingDirectory = $PWD.Path; $link.IconLocation = Join-Path $PWD 'assets\autoseller.ico'; $link.Description = 'Start AutoSeller'; $link.Save()" >nul 2>nul
+
 if "%~1"=="here" goto run
 if defined WT_SESSION goto run
 if defined TERM_PROGRAM goto run

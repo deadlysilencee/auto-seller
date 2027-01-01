@@ -168,8 +168,9 @@ class ExpiryTests(CookieCase):
         await seller.auth.fetch_user_info()
         self.accounts = {NEW: 42, OTHER: 7}
         requests = [asyncio.create_task(seller.auth.request("GET", f"{ITEM_URL}/{name}")) for name in "ab"]
-        await asyncio.sleep(0.1)
-        self.assertTrue(seller.cookie_expired)
+        async with asyncio.timeout(5):
+            while not seller.cookie_expired:
+                await asyncio.sleep(0.01)
         self.assertIn("cookie expired", str(seller.console_panel.view(None)))
         for content in ('{"Cookie": "half-sav', json.dumps({"Cookie": "wrong"}), json.dumps({"Cookie": OTHER}),
                         json.dumps({"Cookie": f"  {NEW}\n"})):

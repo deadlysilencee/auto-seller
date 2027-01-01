@@ -29,3 +29,6 @@ desktop.ini
 *.bak
 *.log
 *.tmp
+
+# The launcher makes it, with the path of this folder
+*.lnk

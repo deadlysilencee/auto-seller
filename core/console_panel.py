@@ -24,10 +24,10 @@ LOW_PRICE_RATIO = 0.7
 KIND_STYLES = {"UGC Limited": "\x1b[1;38;2;255;255;255;48;2;0;105;170m", "Limited": "\x1b[1;38;2;20;20;20;48;2;235;180;50m"}
 # Behind the label of the user's own offer.
 FIRST, NOT_FIRST = "\x1b[1;38;2;20;20;20;48;2;80;200;100m", "\x1b[1;38;2;20;20;20;48;2;240;150;60m"
-PROGRESS_MIN_WIDTH, PROGRESS_MAX_WIDTH = 10, 40
-# Dark enough to read as the empty part of the progress bar.
-EMPTY = "\x1b[38;2;65;65;65m"
-READY = "\x1b[38;2;110;170;200m"
+PROGRESS_MIN_WIDTH, PROGRESS_MAX_WIDTH = 12, 40
+UNKNOWN_WIDTH = 3
+# Colours of the progress bar. The last one is dark enough for its empty part, and light enough to read.
+SKIPPED, LOADED, WAITING = "\x1b[38;2;200;200;200m", "\x1b[38;2;80;160;235m", "\x1b[38;2;100;100;100m"
 SCREEN_KEYS = {"a": "activity", "s": "settings"}
 
 
@@ -129,31 +129,48 @@ class ConsolePanel:
             rows[4].append((f"  at {item.quoted_at:%H:%M:%S}", DIM))
         return rows
 
-    def _progress(self, size, item):
-        """Show how far the run has got: a bar with the listed, queued, skipped, loaded and other items, and the numbers."""
+    def _states(self):
+        """Count the items of this run by state, in the order of the progress bar, with the name and colour of each."""
         seller = self.seller
-        total, left, queued = seller.item_count, seller.left_count, seller.pending_listings
-        ready = seller.ready_count
-        listed = sum(1 for listing in seller.listings.values() if listing.count and not listing.pending)
-        text = [(f"Item {self.page + 1} of {total} · " if item else "", DIM), (f"{left} left", BOLD), (" · ", DIM),
-                (f"listed so far: {seller.total_sold}", GREEN)]
-        if queued:
-            text.append((f" · {queued} in the queue", ACCENT))
+        done = [listing for listing in seller.listings.values() if not listing.pending]
+        listed = sum(listing.count > 0 for listing in done)
+        failed = sum(bool(listing.error) and not listing.count for listing in done)
+        left, waiting, queued = seller.left_count, seller.pending_item_count, seller.pending_listings
+        states = ((listed, "listed", GREEN), (queued, "in the queue", ACCENT), (failed, "failed", RED),
+                  (seller.item_count - left - listed - queued - failed, "skipped", SKIPPED),
+                  (left - waiting, "loaded", LOADED), (waiting, "not loaded", WAITING))
+        return [state for state in states if state[0] > 0]
+
+    def _progress(self, size, item):
+        """Show how far the run has got: a bar with a part for each state, and what the parts mean, in the same order."""
+        seller, states = self.seller, self._states()
+        place = [(f"Item {self.page + 1} of {seller.shown_total}", DIM)] if item else []
+        left = [(f"{seller.left_count} left", BOLD)]
+        legend = [(f"{count} {name}", style) for count, name, style in states]
+        loading = [("loading inventory", YELLOW)] if seller.inventory_loading else []
+        checked = [(f"loading inventory: {seller.checked_count:,} checked", YELLOW)] if loading else []
+        versions = [[*place, *left, *legend, *checked], [*place, *left, *legend, *loading],
+                    [*place, *legend, *loading], [*legend, *loading], legend]
+        versions = [[part for entry in version for part in ((" · ", DIM), entry)][1:] for version in versions]
         if size is None:
-            return [("  ", ""), *text]
-        room = size.columns - 5 - sum(len(part) for part, _ in text)
-        note = f" · {ready} loaded"
-        if ready and room - len(note) >= PROGRESS_MIN_WIDTH:
-            text.insert(2, (note, READY))
-            room -= len(note)
-        width = min(PROGRESS_MAX_WIDTH, max(PROGRESS_MIN_WIDTH, room))
-        parts, used = [], 0
-        for count, style in ((listed, GREEN), (queued, ACCENT), (total - left - listed - queued, DIM), (ready, READY)):
-            # Even one item is visible, and the bar is full only at the end.
-            length = min(max(1, round(count / total * width)), width - used - (1 if left else 0)) if count > 0 else 0
-            parts.append(("━" * length, style))
-            used += length
-        return [("  ", ""), *parts, ("━" * (width - used), EMPTY if left else DIM), ("  ", ""), *text]
+            return [("  ", ""), *versions[0]]
+        # The length depends only on the window. More items make the parts narrower, not the bar longer.
+        width = min(PROGRESS_MAX_WIDTH, max(PROGRESS_MIN_WIDTH, size.columns // 4))
+        room = size.columns - 5 - width
+        text = next((version for version in versions if sum(len(part) for part, _ in version) <= room), legend[:1])
+        # The dots stand for the part of the inventory nobody knows yet.
+        dots = "·" * (UNKNOWN_WIDTH if loading else 0)
+        lengths = self._share([count for count, *_ in states], width - len(dots))
+        bar = [("━" * length, style) for length, (_, _, style) in zip(lengths, states)]
+        return [("  ", ""), *bar, *([(dots, YELLOW)] if dots else []), ("  ", ""), *text]
+
+    @staticmethod
+    def _share(counts, width):
+        """Divide the width in proportion to the counts. Even one item gets a cell."""
+        lengths = [max(1, count * width // sum(counts)) for count in counts]
+        while lengths and (rest := width - sum(lengths)):
+            lengths[lengths.index(max(lengths))] += 1 if rest > 0 else -1
+        return lengths
 
     def _layout(self, item, size, header):
         """Place the picture, the facts and the chart next to each other under the header, as the window allows."""

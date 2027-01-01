@@ -1,13 +1,14 @@
 """Going on to the next item at once, and what the card tells about the run and the user's own offer."""
 import asyncio
+import re
 import unittest
+from contextlib import nullcontext
 from datetime import timedelta
 from time import monotonic
 from unittest.mock import AsyncMock, patch
 
-from core.clients import Auth, RobloxError
-from core.console import DIM
-from core.console_panel import EMPTY, READY
+from core.clients import AccountError, Auth, RobloxError
+from core.console_panel import LOADED, SKIPPED, WAITING, ConsolePanel
 from core.instances import Item
 from tests.test_selling import Market, SellerCase
 
@@ -181,6 +182,126 @@ class AheadTests(SellerCase):
         self.assertEqual(seller.rich_presence.update.await_args.kwargs["state"], "Item 1 of 2")
 
 
+class InventoryTests(SellerCase):
+    """The first item opens while the rest of the inventory is still loading."""
+
+    def make(self, **options):
+        seller = super().make(**options)
+        seller.sort_items_by = "price"
+        seller.inventory_retries = 0, 0
+        return seller
+
+    async def load_pages(self, numbers, page_size, *errors):
+        market = Market(count=max(numbers))
+        market.copies = {number: market.copies[number] for number in numbers}
+        market.page_size, market.inventory_errors = page_size, list(errors)
+        market.next_pages.clear()
+        return await self.load(market=market)
+
+    def details(self):
+        return sum(url.endswith("/catalog/items/details") for url in self.market.calls)
+
+    async def test_first_item_opens_before_the_rest_is_found(self):
+        seller = await self.load_pages(range(1, 251), 100)
+        self.assertEqual((seller.current.id, seller.item_count, seller.checked_count), (1, 100, 100))
+        self.assertEqual((seller.shown_total, seller.inventory_loading), ("100+", True))
+        line = text(seller.console_panel._progress(self.console.dimensions, seller.current))
+        self.assertRegex(line, r"━··· +Item 1 of 100\+ · 100 left · 1 loaded · 99 not loaded · loading inventory: 100 checked$")
+        self.market.pause.clear()
+        await seller.apply_action(seller.current, "sell", report=self.report)
+        await seller._advance_task
+        await seller._ahead_task
+        line = text(seller.console_panel._progress(self.console.dimensions, seller.current))
+        self.assertIn("99 left · 1 in the queue · 41 loaded · 58 not loaded · loading inventory", line)
+        self.market.next_pages.set()
+        await seller._inventory_task
+        self.assertEqual((seller.shown_total, seller.checked_count, self.details()), ("250", 250, 3))
+        line = text(seller.console_panel._progress(self.console.dimensions, seller.current))
+        self.assertNotRegex(line, "···|loading inventory")
+
+    async def test_small_pages_are_checked_together(self):
+        seller = await self.load_pages(range(1, 251), 30)
+        self.assertEqual(seller.item_count, 30)
+        self.market.next_pages.set()
+        await seller._inventory_task
+        self.assertEqual((seller.item_count, self.details()), (250, 4))
+
+    async def test_user_who_is_faster_than_the_inventory_waits_for_it(self):
+        seller = await self.load_pages((1, 2), 1)
+        await seller.apply_action(seller.current, "skip", report=self.report)
+        await asyncio.sleep(0.01)
+        self.assertEqual((seller.advancing, seller.done), (True, False))
+        self.market.next_pages.set()
+        await asyncio.wait_for(seller._advance_task, 2)
+        self.assertEqual((seller.current.id, seller.done), (2, False))
+        await seller.apply_action(seller.current, "skip", report=self.report)
+        await asyncio.wait_for(seller._advance_task, 2)
+        self.assertTrue(seller.done)
+
+    async def test_later_items_are_sorted_in_without_disturbing_those_that_load(self):
+        seller = await self.load_pages((5, 6, 7, 1, 2), 3)
+        request, go_on = seller.auth.request, asyncio.Event()
+        self.addCleanup(go_on.set)
+
+        async def slow(method, url, **options):
+            if "/item-6/" in url:
+                await go_on.wait()
+            return await request(method, url, **options)
+        seller.auth.request, seller.items_at_once = slow, 1
+        seller.load_ahead()
+        await asyncio.sleep(0.01)
+        self.market.next_pages.set()
+        await seller._inventory_task
+        self.assertEqual([item.id for item in seller._pending_items], [6, 1, 2, 7])
+        go_on.set()
+        await seller._ahead_task
+        self.assertEqual([item.id for item in seller.items], [5, 6, 1, 2, 7])
+
+    async def test_failed_page_is_tried_again_without_repeating_items(self):
+        seller = await self.load_pages(range(1, 6), 2, RobloxError("HTTP 503"), RobloxError("HTTP 500"))
+        self.market.next_pages.set()
+        await seller._inventory_task
+        self.assertEqual((seller.item_count, seller.checked_count), (5, 5))
+        await seller._load_position(9)
+        self.assertEqual([item.id for item in seller.items], [1, 2, 3, 4, 5])
+
+    async def test_selling_goes_on_when_the_rest_cannot_be_loaded(self):
+        for errors, left in (([RobloxError("HTTP 503")] * 5, 2), ([AccountError("Cookie")] * 5, 4), ([KeyError("data")] * 5, 4)):
+            with self.subTest(errors[0]), self.assertLogs(level="ERROR") if left == 4 and "data" in str(errors[0]) else nullcontext():
+                seller = await self.load_pages(range(1, 6), 2, *errors)
+                self.market.next_pages.set()
+                await seller._inventory_task
+                self.assertEqual((len(self.market.inventory_errors), seller.shown_total), (left, "2"))
+                self.assertFalse(await seller._load_position(2))
+
+    async def test_error_before_the_first_item_is_raised(self):
+        seller = self.make(market=Market(count=1))
+        seller.auth.request = AsyncMock(side_effect=RobloxError("HTTP 503"))
+        self.addAsyncCleanup(seller.auth.close_session)
+        with self.assertRaisesRegex(RobloxError, "503"):
+            await seller._load_items()
+        self.assertEqual((seller.inventory_loading, seller.auth.request.await_count), (False, 1))
+
+    async def test_inventory_leaves_requests_for_prices(self):
+        with patch("main.AutoSeller.batches_a_minute", 1):
+            seller = await self.load_pages(range(1, 301), 100)
+            self.market.next_pages.set()
+            await asyncio.sleep(0.05)
+            self.assertEqual(self.details(), 1)
+            seller._pending_items.clear()  # Now the user has to wait for the inventory.
+            async with asyncio.timeout(3):
+                while self.details() == 1:
+                    await asyncio.sleep(0.05)
+
+    async def test_prices_are_updated_in_the_order_of_the_items(self):
+        seller = self.make()
+        self.addAsyncCleanup(seller.auth.close_session)
+        seller.price_book.remember({"id": number, "lowestResalePrice": number * 10} for number in (5, 6, 1, 2))
+        seller.price_book.arrange([1, 9, 2, 5])
+        self.assertEqual(list(seller.price_book._offers), [1, 2, 5, 6])
+        self.assertEqual(seller.price_book._offers[5][0], 50)
+
+
 class ProgressTests(SellerCase):
     def bar(self, columns=130):
         line = self.seller.console_panel._progress(type(self.console.dimensions)((columns, 50)), self.seller.console_panel.item)
@@ -190,40 +311,57 @@ class ProgressTests(SellerCase):
         line = self.seller.console_panel._progress(self.console.dimensions, self.seller.console_panel.item)
         return [style for part, style, *_ in line if part and not part.strip("━")]
 
-    async def test_progress_counts_listed_queued_skipped_and_remaining_items(self):
+    async def test_progress_explains_every_colour_in_the_order_of_the_bar(self):
         seller = await self.load(market=Market(count=8))
-        self.assertEqual(self.bar()[0], [40])
-        self.assertIn("Item 1 of 8 · 8 left · listed so far: 0", self.bar()[1])
-        for action in ("sell", "skip", "sell"):
+        self.assertEqual(self.bar(160), ([5, 35], "  " + "━" * 40 + "  Item 1 of 8 · 8 left · 1 loaded · 7 not loaded"))
+        for action in ("sell", "skip", "sell", "sell"):
             if seller.current.id == 3:
                 await self.settle()
                 self.market.pause.clear()
             await seller.apply_action(seller.current, action, report=self.report)
             await seller._advance_task
-        lengths, line = self.bar()
-        self.assertEqual(lengths, [5, 5, 5, 25])
-        self.assertIn("Item 4 of 8 · 5 left · listed so far: 1 · 1 in the queue", line)
-        self.assertLessEqual(len(self.bar(80)[1]), 80)
+        seller.listings[4].pending, seller.listings[4].error = False, "HTTP 500"
+        lengths, line = self.bar(160)
+        self.assertEqual(lengths, [5, 5, 5, 5, 5, 15])
+        self.assertTrue(line.endswith(
+            "Item 5 of 8 · 4 left · 1 listed · 1 in the queue · 1 failed · 1 skipped · 1 loaded · 3 not loaded"), line)
+        parts = seller.console_panel._progress(type(self.console.dimensions)((160, 50)), seller.current)
+        colours = [style for part, style in parts if part.strip() and not part.strip("━")]
+        names = [style for part, style in parts if re.match(r"\d+ (?!left)", part)]
+        self.assertEqual((colours, len(set(colours))), (names, 6))
+        for columns in (60, 80, 100, 120):
+            lengths, line = self.bar(columns)
+            self.assertEqual(sum(lengths), max(12, columns // 4))
+            self.assertLessEqual(len(line), columns - 1)
+        self.assertIn("  1 listed", self.bar(120)[1])
 
-    async def test_bar_is_full_only_at_the_end(self):
+    async def test_more_items_make_the_parts_narrower_and_not_the_bar_longer(self):
+        seller = await self.load(market=Market(count=60))
+        seller.load_ahead()
+        await seller._ahead_task
+        self.assertEqual((self.bar(160)[0], self.styles()), ([28, 12], [LOADED, WAITING]))
+        seller._pending_items.extend([seller.items[-1]] * 1000)
+        self.assertEqual(self.bar(160)[0], [1, 39])
+        seller.inventory_loading = True
+        lengths, line = self.bar(160)
+        self.assertEqual((sum(lengths), line.count("·", 0, 42)), (37, 3))
+
+    def test_bar_always_has_its_length_and_shows_every_state(self):
+        share = ConsolePanel._share
+        for counts in ([1], [1, 1, 1, 1, 1, 9999], [45, 45, 7, 1, 1, 1], [20, 20, 20, 20, 19, 1], [1000, 1]):
+            for width in (9, 12, 37, 40):
+                lengths = share(counts, width)
+                self.assertEqual((sum(lengths), min(lengths) > 0), (width, True), (counts, width))
+        self.assertEqual(share([], 40), [])
+
+    async def test_bar_shows_no_waiting_part_only_at_the_end(self):
         seller = await self.load(market=Market(count=100))
         while not seller.done:
             await seller.apply_action(seller.current, "skip", report=self.report)
             await seller._advance_task
             if not seller.done:
-                self.assertEqual(self.styles()[-1], EMPTY, seller.left_count)
-        self.assertEqual((seller.left_count, self.bar()[0], self.styles()), (0, [40], [DIM]))
-
-    async def test_loaded_items_are_shown_on_the_bar(self):
-        seller = await self.load(market=Market(count=60))
-        self.assertNotIn("loaded", self.bar()[1])
-        seller.load_ahead()
-        await seller._ahead_task
-        self.assertEqual((self.bar()[0], self.styles()), ([27, 13], [READY, EMPTY]))
-        self.assertIn("Item 1 of 60 · 60 left · 40 loaded · listed so far: 0", self.bar()[1])
-        # The bar itself is more useful than the number in a small window.
-        self.assertNotIn("loaded", self.bar(60)[1])
-        self.assertEqual(self.styles(), [READY, EMPTY])
+                self.assertIn(self.styles()[-1], (LOADED, WAITING), seller.left_count)
+        self.assertEqual((seller.left_count, self.bar(160)[0], self.styles()), (0, [40], [SKIPPED]))
 
     async def test_items_without_copies_leave_the_total(self):
         market = Market(count=3)

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from core.authenticator import Authenticator
-from core.clients import AccountError, Auth
+from core.clients import AccountError, Auth, read_challenge
 from core.main_tools import ConfigLoader
 from tests.test_marketplace import SECRET
 
@@ -41,6 +41,7 @@ class ConfirmationTests(unittest.IsolatedAsyncioTestCase):
         self.next_challenge = ""
         self.accept = True
         self.reject_code = False
+        self.details = [{"challengeId": "inner", "actionType": "Generic"}]  # The last one repeats.
         with patch("core.clients.ClientSession", return_value=SimpleNamespace(request=self.respond)):
             self.auth = Auth("cookie", Authenticator(SECRET))
         self.auth.authenticator.next_code = AsyncMock(return_value="287082")
@@ -54,7 +55,7 @@ class ConfirmationTests(unittest.IsolatedAsyncioTestCase):
                 return Response(200)
             return Response(403, {"errors": [{"message": "Challenge is required to authorize the request"}]}, {
                 "rblx-challenge-id": "outer", "rblx-challenge-type": self.challenge_type,
-                "rblx-challenge-metadata": self.encode({"challengeId": "inner", "actionType": "Generic"}),
+                "rblx-challenge-metadata": self.encode(self.details.pop(0) if len(self.details) > 1 else self.details[0]),
             })
         if url.endswith("/users/42/configuration"):
             return Response(200, self.configuration)
@@ -86,6 +87,30 @@ class ConfirmationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body, {"price": 5})
         self.assertEqual(headers["rblx-challenge-id"], "outer")
         self.assertEqual(json.loads(base64.b64decode(headers["rblx-challenge-metadata"])), answer)
+
+    async def test_unreadable_request_is_asked_for_again_once(self):
+        self.details = [{"userId": "42"}, {"challengeId": "inner"}]
+        await self.auth.request("PATCH", LISTING_URL)
+        self.assertEqual(self.steps(), ["resale", "resale", "verify", "continue", "resale"])
+        self.calls.clear()
+        self.details = [{"userId": "42-secret", "shouldShowRememberDeviceCheckbox": True}]
+        with self.assertRaisesRegex(AccountError, "no challengeId, only shouldShow.*, userId") as caught:
+            await self.auth.request("PATCH", LISTING_URL)
+        self.assertNotIn("secret", str(caught.exception))
+        self.assertEqual(self.steps(), ["resale", "resale"])
+
+    def test_request_is_read_in_every_usual_notation(self):
+        details = {"challengeId": "a?>~~", "actionType": None, "note": "\u00ff\u00fe?>"}
+        plain = json.dumps(details, ensure_ascii=False)
+        standard, safe = (encode(plain.encode()).decode() for encode in (base64.b64encode, base64.urlsafe_b64encode))
+        self.assertNotEqual(standard, safe)
+        for encoded in (standard, safe, standard.rstrip("="), safe.rstrip("=") + "\n", plain):
+            with self.subTest(encoded):
+                self.assertEqual(read_challenge(encoded), {"challengeId": "a?>~~", "actionType": "Generic"})
+        for encoded, reason in ((None, "no details"), ("", "no details"), ("%%%", "unknown format"),
+                                (self.encode([1]), "empty details"), (self.encode({}), "empty details")):
+            with self.subTest(encoded), self.assertRaisesRegex(ValueError, reason):
+                read_challenge(encoded)
 
     async def test_rejected_authenticator_code_explains_what_to_check(self):
         self.reject_code = True

@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-LAUNCHER = ROOT / "auto-seller.bat"
+LAUNCHER = next(ROOT.glob("*.bat"))
 
 
 class LauncherTests(unittest.TestCase):
@@ -34,6 +34,25 @@ class LauncherTests(unittest.TestCase):
                 self.assertIn("Broken settings" if paused else home.name, output)
                 # Waiting consumes the line sent above, whatever the language of Windows is.
                 self.assertEqual(len(done.stdout.strip().splitlines()), 1, output)
+
+    @unittest.skipUnless(os.name == "nt", "The launcher is for Windows")
+    def test_launcher_makes_a_shortcut_with_an_icon_once(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder) / "Auto Seller (1) & co"
+            (home / "assets").mkdir(parents=True)
+            shutil.copy(LAUNCHER, home)
+            shutil.copy(ROOT / "assets/autoseller.ico", home / "assets")
+            (home / "main.py").write_text("print('started')")
+            shortcut = home / "AutoSeller.lnk"
+            command = f'cmd /c ""{home / LAUNCHER.name}" here"'
+            subprocess.run(command, cwd=ROOT, capture_output=True, timeout=25)
+            content = shortcut.read_bytes()
+            for text in (f'/c ""{home / LAUNCHER.name}""', str(home / "assets/autoseller.ico")):
+                self.assertIn(text.encode("utf-16-le"), content)
+            # The command in the shortcut must work with such a folder name.
+            done = subprocess.run(f'cmd /c ""{home / LAUNCHER.name}""', cwd=ROOT, env=os.environ | {"WT_SESSION": "1"},
+                                  text=True, capture_output=True, timeout=25)
+            self.assertEqual((done.stdout.strip(), shortcut.read_bytes()), ("started", content))
 
 
 if __name__ == "__main__":

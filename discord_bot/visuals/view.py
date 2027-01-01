@@ -154,7 +154,7 @@ class ControlPanel(View):
         checked = f" · prices from {item.quoted_at:%H:%M}" if item.quoted_at else ""
         total, left = self.seller.item_count, self.seller.left_count
         filled = (total - left) * 10 // total
-        embed.set_footer(text=f"{'▰' * filled}{'▱' * (10 - filled)} Item {self.index + 1} of {total} · {left} left · "
+        embed.set_footer(text=f"{'▰' * filled}{'▱' * (10 - filled)} Item {self.index + 1} of {self.seller.shown_total} · {left} left · "
                               f"{pending} pending{checked}")
         return embed
 

@@ -28,6 +28,25 @@ class AccountError(RobloxError):
     """The account needs attention, so the next request would fail the same way."""
 
 
+def read_challenge(encoded):
+    """Return what a two-step answer needs from the details Roblox sends. ValueError says what is wrong with them."""
+    encoded = (encoded or "").strip()
+    if not encoded:
+        raise ValueError("it has no details")
+    try:
+        # Accept both alphabets, and base64 without the padding at the end.
+        standard = encoded.replace("-", "+").replace("_", "/").rstrip("=")
+        details = json.loads(encoded if encoded.startswith("{") else
+                             base64.b64decode(standard + "=" * (-len(standard) % 4), validate=True))
+    except ValueError as error:
+        raise ValueError("its details have an unknown format") from error
+    if not isinstance(details, dict) or not details.get("challengeId"):
+        # The names help to find the reason. The values may be secret.
+        names = ", ".join(sorted(details)) if isinstance(details, dict) else ""
+        raise ValueError(f"it has no challengeId, only {names or 'empty details'}")
+    return {"challengeId": details["challengeId"], "actionType": details.get("actionType") or "Generic"}
+
+
 class Auth:
     def __init__(self, cookie: str, authenticator=None):
         self.cookie = cookie
@@ -84,16 +103,8 @@ class Auth:
                 body = body.get("message") or body.get("errorMessage") or body.get("title")
         return body.strip() if isinstance(body, str) and body.strip() else response.reason
 
-    async def _confirm(self, challenge_id, encoded_metadata, cookie):
+    async def _confirm(self, challenge_id, challenge, cookie):
         """Pass a two-step challenge with the owner's code and return headers for the retry."""
-        try:
-            metadata = json.loads(base64.b64decode(encoded_metadata))
-            challenge = {"challengeId": metadata["challengeId"],
-                         "actionType": metadata.get("actionType") or "Generic"}
-        except (ValueError, KeyError, TypeError, AttributeError) as error:
-            raise AccountError("Roblox sent a verification request AutoSeller cannot read. "
-                               "Confirm the action on Roblox.") from error
-
         verify_url = f"https://twostepverification.roblox.com/v1/users/{self.user_id}/challenges/authenticator/verify"
         async with self._confirm_lock:
             Display.info("Roblox asked for a verification code. Getting it from the authenticator")
@@ -201,6 +212,7 @@ class Auth:
         rate_retries = 0
         read_retries = 0
         confirmation = {}
+        unreadable = False
         while True:
             while (wait := self._resume_at.get(bucket, 0) - monotonic()) > 0:
                 self._waiting[bucket] = monotonic() + wait
@@ -276,7 +288,15 @@ class Auth:
                 raise AccountError("Roblox requires verification for this action (HTTP 403"
                                    f"{', ' + challenge_type if challenge_type else ''}). "
                                    f"Open the item on Roblox and follow the confirmation prompts there.{hint}")
-            confirmation = await self._confirm(challenge_id, metadata, cookie)
+            try:
+                challenge = read_challenge(metadata)
+            except ValueError as error:
+                if not unreadable:  # Roblox did nothing yet, so ask once more. It sends a new challenge then.
+                    unreadable = True
+                    continue
+                raise AccountError(f"Roblox asked for a verification code, but AutoSeller cannot read the request: "
+                                   f"{error}. Confirm the action on Roblox, then try again.") from error
+            confirmation = await self._confirm(challenge_id, challenge, cookie)
 
     async def fetch_user_info(self):
         user = await self.request("GET", USER_URL)

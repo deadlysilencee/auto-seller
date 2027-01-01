@@ -6,13 +6,11 @@ from .constants import ITEM_TYPES
 
 
 async def get_user_inventory(auth: Auth):
+    """Yield the asset IDs of each inventory page."""
     url = f"https://inventory.roblox.com/v2/users/{auth.user_id}/inventory"
-    asset_ids = {}
     async for page in auth.pages(url, "data", assetTypes=",".join(ITEM_TYPES.values()),
                                  limit=100, sortOrder="Desc"):
-        for asset in page:
-            asset_ids[int(asset["assetId"])] = None
-    return list(asset_ids)
+        yield [int(asset["assetId"]) for asset in page]
 
 
 async def get_items_details(asset_ids, auth: Auth):
@@ -48,6 +46,11 @@ class PriceBook:
             if "lowestResalePrice" in item:
                 # A price of 0 means that nobody sells the item.
                 self._offers[int(item["id"])] = item["lowestResalePrice"] or None, datetime.now()
+
+    def arrange(self, asset_ids):
+        """Put the items in the order they are shown, because the next ones are updated together."""
+        offers = self._offers
+        self._offers = {asset_id: offers[asset_id] for asset_id in asset_ids if asset_id in offers} | offers
 
     async def lowest(self, asset_id):
         """Return (price, time), or None if the catalog does not say."""
