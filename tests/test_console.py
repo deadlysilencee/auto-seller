@@ -8,8 +8,8 @@ from contextlib import redirect_stdout
 from functools import partial
 from unittest.mock import Mock, patch
 
-from core.console import (HOVER, ConsoleExit, LiveConsole, Mouse, NumberField, Option, Terminal, TextField, fit,
-                          parse_input)
+from core.console import (BOLD, HOVER, Area, ConsoleExit, LiveConsole, Mouse, NumberField, Option, Terminal, TextField,
+                          fit, parse_input)
 from core.picture import BASIC_BLOCKS
 from core.visuals import Display
 
@@ -74,6 +74,28 @@ class ConsoleTests(unittest.IsolatedAsyncioTestCase):
             console.write("❯ ✓ ✗ ▁▂▃▄▅▆▇█")
         self.assertEqual([call.args[0] for call in output.write.call_args_list], ["❯ ✓ ▁▅█", "► √ × __▄▄▄▄██"])
         self.assertEqual(console.picture_options, {"graphics": None, "blocks": BASIC_BLOCKS})
+
+    async def test_view_learns_at_once_which_column_is_under_the_mouse(self):
+        console = FakeConsole()
+
+        def view(size):
+            column = console.pointed_column("chart")
+            return [[("Title", "")], [("ab ", ""), ("cde", "", Area("chart", 4)), ("fg", "")], [(f"column {column}", "")]]
+        with console.screen(view):
+            for x, y, shown in ((3, 1, 4), (5, 1, 6), (6, 1, None), (2, 1, None), (4, 0, None), (4, 30, None)):
+                console._pointer = x, y
+                console.draw()
+                self.assertEqual(console._last_lines[2], f"column {shown}\x1b[K")
+        self.assertIsNone(console.pointed_column("other"))
+
+    async def test_only_the_changed_end_of_a_line_is_written(self):
+        console = FakeConsole()
+        end = ["old"]
+        with console.screen(lambda size: [[("日本 ", ""), (end[0], BOLD)]]):
+            for end[0], written in (("old", "\x1b[1;1H日本 \x1b[1mold\x1b[0m\x1b[K"), ("new", "\x1b[1;6H\x1b[1mnew\x1b[0m\x1b[K")):
+                console.draw()
+                self.assertIn(written, console.output[-1])
+            self.assertNotIn("日本", console.output[-1])
 
     async def test_blank_lines_give_way_before_the_header(self):
         console = FakeConsole(lines=8)

@@ -36,7 +36,7 @@ class DiscordPanelTests(SellerCase):
         await self.open()
         sent = self.channel.send.await_args.kwargs
         self.assertEqual(sent["embed"].image.url, "attachment://chart.png")
-        self.assertEqual(decode_png(sent["files"][0].fp.read())[:2], (800, 340))
+        self.assertEqual(decode_png(sent["files"][0].fp.read())[:2], (800, 420))
         with patch("discord_bot.visuals.view.png_chart", return_value=None) as draw:
             await self.click(self.panel.period_button)
         self.assertEqual((draw.call_args.args[1], self.panel.period_button.label), (90, "90 days"))

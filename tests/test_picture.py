@@ -194,16 +194,22 @@ class CardTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(console.output), count)
             item.name = "Renamed"
             console.draw()
-            self.assertEqual(console.output[-1].count("\x1bP"), 1)
+            # The picture takes long to draw, so a change to the right of it must leave it alone.
+            self.assertEqual(console.output[-1].count("\x1bP"), 0)
+            self.assertIn(f"\x1b[5;{PICTURE_WIDTH + 6}H", console.output[-1])
+            item.picture = [*item.picture[:3], *item.picture[4:], item.picture[3]]
+            item.picture[3] = [("  ", "", Pixels("OTHER"))]
+            console.draw()
+            self.assertIn("OTHER", console.output[-1])
             self.assertEqual(console._find_buttons([[("  ", "", strip)]]), {})
             console.dimensions = os.terminal_size((120, 40))
             console.draw()
-            self.assertEqual(console.output[-1].count("\x1bP"), PICTURE_HEIGHT)
+            self.assertEqual(console.output[-1].count("\x1bP"), PICTURE_HEIGHT - 1)
 
     async def test_pointing_at_a_button_keeps_the_picture_in_its_line(self):
         console = FakeConsole()
         strip, button = ("  ", "", Pixels("PIXELS")), ("Period", "", Click("key", "p"))
-        with console.screen(lambda size: [[strip, button]]):
+        with console.screen(lambda size: [[button, strip]]):
             console.draw()
             console._pointer = 3, 0
             console.draw()

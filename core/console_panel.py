@@ -3,7 +3,7 @@ import asyncio
 from functools import partial
 
 from .activity import ActivityScreen
-from .chart import PERIODS, text_chart
+from .chart import JUMP, PERIODS, TextChart
 from .clients import RobloxError
 from .console import ACCENT, BOLD, BUTTON, DIM, GREEN, RED, YELLOW, Click, NumberField, Option, pad
 from .constants import TITLE, VERSION
@@ -15,7 +15,9 @@ from .visuals import Display
 PICTURE_WIDTH, PICTURE_HEIGHT = 22, 11
 PICTURE_MIN_COLUMNS, PICTURE_MIN_LINES = 78, 30
 CARD_WIDTH = 48
-CHART_MIN_WIDTH, CHART_MAX_WIDTH, CHART_HEIGHT = 36, 74, 9
+CHART_MIN_WIDTH, CHART_MAX_WIDTH = 36, 98
+# Rows for the price line. Around it are four more: the heading, the dates, the sales and the facts.
+CHART_MIN_ROWS, CHART_MAX_ROWS = 5, 12
 # Typing a price takes one key too few easily, so ask before selling far below the lowest offer.
 LOW_PRICE_RATIO = 0.7
 SCREEN_KEYS = {"a": "activity", "s": "settings"}
@@ -79,13 +81,18 @@ class ConsolePanel:
         color = RED if listing.error else YELLOW if listing.cancelled else ACCENT if listing.pending else GREEN
         return f"  {listing.summary}", color
 
-    def _chart(self, item, width):
+    def _chart(self, item, width, rows):
+        chart = TextChart(item.history, self.days, width, min(CHART_MAX_ROWS, rows))
+        pointed = self.console.pointed_column("chart")
         button = (f" {self.days} days (P) ", BUTTON, Click("key", "p"))
         heading = [("━ ", GREEN), ("Average price by day  ", DIM), button]
-        lines = [heading, *text_chart(item.history, self.days, width)]
+        lines = [heading, *chart.lines(pointed)]
+        if pointed is not None:
+            return [*lines, [(chart.describe(pointed), BOLD)]]
         facts = [f"Sold {item.display_value(item.quantity_sold)}"] if item.quantity_sold is not None else []
         facts += [f"Original price {item.display_value(item.price)}"] if item.price is not None else []
-        return [*lines, [(" · ".join(facts), DIM)]] if facts else lines
+        jumps = chart.describe_jumps()
+        return [*lines, [(jumps, JUMP), (" · ".join(["", *facts] if jumps else facts), DIM)]]
 
     def _card(self, item):
         rows = [[(item.name, BOLD)], [(f"by {item.creator_name}", DIM)], [(item.link, DIM)], []]
@@ -114,13 +121,16 @@ class ConsolePanel:
             if picture:
                 chart_room -= PICTURE_WIDTH + 3
             if chart_room >= CHART_MIN_WIDTH:
-                block = _beside(block, self._chart(item, min(CHART_MAX_WIDTH, chart_room)), CARD_WIDTH + 2)
+                # As high as the card or the picture, and higher in windows with room to spare.
+                rows = 6 if size.lines < PICTURE_MIN_LINES else 7 + max(0, size.lines - 36)
+                block = _beside(block, self._chart(item, min(CHART_MAX_WIDTH, chart_room), rows), CARD_WIDTH + 2)
         if picture:
             drawing = item.picture or [[(" " * PICTURE_WIDTH, "")]] * PICTURE_HEIGHT
             block = _beside(drawing, block, PICTURE_WIDTH + 3)
         if item.history and chart_room < CHART_MIN_WIDTH and size.columns >= CHART_MIN_WIDTH + 8 \
-                and size.lines >= PICTURE_MIN_LINES + CHART_HEIGHT + 1:
-            block = [*block, [], *self._chart(item, min(CHART_MAX_WIDTH, size.columns - 6))]
+                and size.lines >= PICTURE_MIN_LINES + CHART_MIN_ROWS + 5:
+            rows = CHART_MIN_ROWS + max(0, size.lines - 43)
+            block = [*block, [], *self._chart(item, min(CHART_MAX_WIDTH, size.columns - 6), rows)]
         return block
 
     def view(self, size):

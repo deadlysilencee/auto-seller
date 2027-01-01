@@ -10,6 +10,7 @@ import unicodedata
 from collections import deque
 from contextlib import contextmanager
 from datetime import datetime
+from itertools import takewhile
 from time import monotonic, sleep
 from typing import NamedTuple
 
@@ -66,6 +67,12 @@ class Click(NamedTuple):
     """A click on a button: ("option", position), ("number", value) or ("key", name)."""
     kind: str
     value: object
+
+
+class Area(NamedTuple):
+    """A part of a chart that reacts to the mouse without a click. `column` is its place in the whole area."""
+    name: str
+    column: int = 0
 
 
 def _cell_width(char):
@@ -448,7 +455,8 @@ class EventHandler(logging.Handler):
 class LiveConsole:
     """Redraws one screen in place. The event history is printed when it closes.
 
-    Screen lines are lists of (text, style) parts. A third item makes a part a button (Click) or a picture (Pixels).
+    Screen lines are lists of (text, style) parts. A third item makes a part a button (Click), a picture (Pixels)
+    or an Area.
     """
 
     live = True
@@ -466,8 +474,10 @@ class LiveConsole:
         self._exiting = False
         self._owner = None
         self._pointer = None
+        self._pointed = None
         self._buttons = {}
         self._last_lines = []
+        self._last_parts = []
         self._last_size = None
 
     def write(self, text):
@@ -622,9 +632,9 @@ class LiveConsole:
         return buttons
 
     @staticmethod
-    def _render(line, width):
-        """Return what to write for a line. Pictures come last, because text erases what it covers."""
-        output, x = f"{fit(line, width)}\x1b[K", 0
+    def _render(line, width, x=0):
+        """Return what to write for a line from column `x`. Pictures come last, because text erases what it covers."""
+        output = f"{fit(line, width - x)}\x1b[K"
         for text, _, *extra in line:
             if extra and isinstance(extra[0], Pixels) and x + cells(text) <= width:
                 output += f"\x1b[{x + 1}G{extra[0].data}"
@@ -634,8 +644,21 @@ class LiveConsole:
     def _button_at(self, x, y):
         return next((click for (row, click), (start, end) in self._buttons.items() if row == y and start <= x < end), None)
 
-    def draw(self):
-        size = self.size()
+    def pointed_column(self, name):
+        """Return which column of the area is under the mouse, or None."""
+        return self._pointed[1] if self._pointed and self._pointed[0] == name else None
+
+    def _find_pointed(self, lines):
+        x = 0
+        if self._pointer and self._pointer[1] < len(lines):
+            for text, _, *extra in lines[self._pointer[1]]:
+                inside = self._pointer[0] - x
+                if 0 <= inside < cells(text) and extra and isinstance(extra[0], Area):
+                    return extra[0].name, extra[0].column + inside
+                x += cells(text)
+        return None
+
+    def _compose(self, size):
         width, height = size.columns - 1, size.lines
         view, messages = self._topmost(self._screens, (lambda size: [], True))
         messages = messages and bool(self.events)
@@ -649,6 +672,15 @@ class LiveConsole:
         if messages and free > 0:
             heading = [[("  Recent activity", DIM)]] if free > 3 else []
             lines += [[], *heading, *self._event_lines(width, free - len(heading))]
+        return lines
+
+    def draw(self):
+        size = self.size()
+        width = size.columns - 1
+        lines = self._compose(size)
+        before, self._pointed = self._pointed, self._find_pointed(lines)
+        if self._pointed != before:  # The view may show what is under the mouse.
+            lines = self._compose(size)
         self._buttons = self._find_buttons(lines)
         hovered = self._pointer and self._button_at(*self._pointer)
         if hovered:
@@ -659,16 +691,22 @@ class LiveConsole:
         changes = []
         if size != self._last_size:
             changes.append("\x1b[2J")
-            self._last_lines, self._last_size = [], size
-        # Rewriting only the changed lines in one synchronized update avoids flicker.
+            self._last_lines, self._last_parts, self._last_size = [], [], size
+        # Rewriting only what has changed in one synchronized update avoids flicker.
         for row, line in enumerate(rendered):
-            if row >= len(self._last_lines) or line != self._last_lines[row]:
+            if row >= len(self._last_lines):
                 changes.append(f"\x1b[{row + 1};1H{line}")
+            elif line != self._last_lines[row]:
+                # Leave the unchanged start of the line alone. It may hold a picture, which takes long to draw.
+                same = sum(1 for _ in takewhile(lambda pair: pair[0] == pair[1], zip(self._last_parts[row], lines[row])))
+                x = sum(cells(text) for text, *_ in lines[row][:same])
+                if x <= width:
+                    changes.append(f"\x1b[{row + 1};{x + 1}H{self._render(lines[row][same:], width, x)}")
         if len(rendered) < len(self._last_lines):
             changes.append(f"\x1b[{len(rendered) + 1};1H\x1b[J")
         if changes:
             self.write(f"\x1b[?2026h{''.join(changes)}\x1b[?2026l")
-            self._last_lines = rendered
+        self._last_lines, self._last_parts = rendered, lines
 
     def _read_input(self):
         """Return a key name or a Click, or None when nothing useful has arrived."""

@@ -7,7 +7,7 @@ Sells your Roblox Limiteds for you. AutoSeller checks the current offers, sugges
 ## Features
 
 - Price suggestions based on the lowest offer and the average price. It never undercuts your own listing.
-- Price and sales chart for 180, 90 or 30 days.
+- Price and sales chart for 180, 90 or 30 days. Rare price jumps are marked with ▲ and do not flatten the chart.
 - Setup, settings and activity right in the console. You do not have to edit any file.
 - Mouse and keyboard control, and a control panel in Discord.
 - Selling several items in a row, after you have checked the list.
@@ -53,6 +53,7 @@ The answers are saved to `config.json`.
 | Tab | Go through the suggested prices |
 | ← → | Go to earlier items and back |
 | P | Change the chart period |
+| Mouse over the chart | See the price and sales of these days |
 | A | Activity: messages, listings of this run and your latest sales on Roblox |
 | S | Settings |
 | Ctrl+V or right click | Paste a cookie, key or address |

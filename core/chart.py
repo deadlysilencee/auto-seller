@@ -3,14 +3,19 @@ import math
 import struct
 import zlib
 from datetime import date, timedelta
+from itertools import groupby
 from typing import NamedTuple
 
+from .console import YELLOW, Area
 from .visuals import BaseColors
 
 PERIODS = (180, 90, 30)
 
 LINE = str(BaseColors.success)
 MUTED = str(BaseColors.info)
+JUMP = YELLOW
+# The background of the column under the mouse.
+POINTED = "\x1b[48;2;80;80;80m"
 BARS = "▁▂▃▄▅▆▇█"
 # Braille dots by column and row inside one character.
 DOTS = ((0x01, 0x02, 0x04, 0x40), (0x08, 0x10, 0x20, 0x80))
@@ -36,12 +41,41 @@ def read_history(data):
     return History(points("priceDataPoints"), points("volumeDataPoints"))
 
 
-def round_up(value):
-    """Return a round axis limit that is not below `value`."""
-    if value <= 10:
-        return 10
-    power = 10 ** math.floor(math.log10(value))
-    return next(int(step * power) for step in (1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10) if step * power >= value)
+class Axis(NamedTuple):
+    """The price range of a chart, with round numbers to label inside it."""
+    bottom: float
+    top: float
+    ticks: list
+
+    def height(self, value):
+        """Return how high the value is, from 0 at the bottom to 1 at the top."""
+        return (value - self.bottom) / (self.top - self.bottom)
+
+
+def make_axis(low, high, count):
+    """Return an axis that fits the prices closely and has at most `count` ticks."""
+    # Small changes of a steady price should not look like jumps.
+    spare = max(high * 0.1, 4, high - low) * 1.08 - (high - low)
+    bottom = max(0, low - spare / 2)
+    top = bottom + high - low + spare
+    for power in range(20):
+        for step in (10 ** power, 2 * 10 ** power, 25 * 10 ** power // 10, 5 * 10 ** power):
+            ticks = list(range(math.ceil(bottom / step) * step, math.floor(top) + 1, step)) if (top - bottom) / step < 50 else []
+            if 0 < len(ticks) <= count:
+                return Axis(bottom, top, ticks)
+    raise ValueError("Prices are out of range")
+
+
+def usual_range(prices):
+    """Return the lowest and the highest price without rare jumps that would squeeze the line into half of the chart."""
+    prices = sorted(prices)
+    first, middle, third = (prices[round((len(prices) - 1) * part)] for part in (0.25, 0.5, 0.75))
+    reach = 3 * max(third - first, middle * 0.1)
+    usual = [price for price in prices if first - reach <= price <= third + reach]
+    low, high = usual[0], usual[-1]
+    room = max(high - low, middle * 0.1) / 2
+    near = [price for price in prices if low - room <= price <= high + room]
+    return near[0], near[-1]
 
 
 def _prices_within(prices, start, end):
@@ -62,66 +96,133 @@ def _month_starts(start, end):
     return [day for day in days if day.day == 1]
 
 
+def _clip(start, end, height):
+    """Return the part of a line segment that lies between 0 and `height`, or None."""
+    (x1, y1), (x2, y2) = start, end
+    if y1 == y2:
+        return (start, end) if 0 <= y1 <= height else None
+    enter, leave = sorted((-y1 / (y2 - y1), (height - y1) / (y2 - y1)))
+    enter, leave = max(0, enter), min(1, leave)
+    if enter > leave:
+        return None
+    return tuple((x1 + (x2 - x1) * part, y1 + (y2 - y1) * part) for part in (enter, leave))
+
+
 class Plot:
     """The part of a history shown for one period."""
 
-    def __init__(self, history, days, today=None):
+    def __init__(self, history, days, ticks, today=None):
         self.days = days
         self.end = today or date.today()
         self.start = self.end - timedelta(days=days - 1)
-        self.prices = _prices_within(history.prices, self.start, self.end)
-        self.sales = [(day, value) for day, value in history.sales if self.start <= day <= self.end]
-        self.top = round_up(max((value for _, value in self.prices), default=0))
-        self.sold = sum(value for _, value in self.sales)
-        self.ticks = _month_starts(self.start, self.end)
+        self.line = _prices_within(history.prices, self.start, self.end)
+        self.prices, self.sales = ({day: value for day, value in points if self.start <= day <= self.end}
+                                   for points in history)
+        self.axis = make_axis(*usual_range([value for _, value in self.line]), ticks) if self.line else None
+        self.months = _month_starts(self.start, self.end)
+        # The days with the highest and the lowest price, if these are off the chart.
+        self.jumps = []
+        for mark, extreme, outside in (("▲", max, lambda value: value > self.axis.top),
+                                       ("▼", min, lambda value: value < self.axis.bottom)):
+            days_outside = [day for day, value in self.prices.items() if outside(value)]
+            if days_outside:
+                self.jumps.append((mark, extreme(days_outside, key=self.prices.get), days_outside))
 
     def position(self, day):
         """Return where the day is on the time axis, from 0 to 1."""
         return (day - self.start).days / max(1, self.days - 1)
 
-
-def _braille_line(plot, columns, rows):
-    cells = [[0] * columns for _ in range(rows)]
-    width, height = columns * 2 - 1, rows * 4 - 1
-    points = [(round(plot.position(day) * width), round((1 - value / plot.top) * height)) for day, value in plot.prices]
-    for (x1, y1), (x2, y2) in zip(points, points[1:] or points):
-        steps = max(abs(x2 - x1), abs(y2 - y1), 1)
-        for step in range(steps + 1):
-            x, y = round(x1 + (x2 - x1) * step / steps), round(y1 + (y2 - y1) * step / steps)
-            cells[y // 4][x // 2] |= DOTS[x % 2][y % 4]
-    return ["".join(chr(0x2800 + cell) if cell else " " for cell in row) for row in cells]
+    def segments(self, width, height):
+        """Return the visible parts of the price line in a field of this size. The top is 0."""
+        points = [(self.position(day) * width, (1 - self.axis.height(value)) * height) for day, value in self.line]
+        parts = (_clip(start, end, height) for start, end in zip(points, points[1:] or points))
+        return [part for part in parts if part]
 
 
-def _sales_bars(plot, columns):
-    totals, days = [0] * columns, [0] * columns
-    for offset in range(plot.days):
-        days[round(plot.position(plot.start + timedelta(days=offset)) * (columns - 1))] += 1
-    for day, value in plot.sales:
-        totals[round(plot.position(day) * (columns - 1))] += value
-    # One column may cover several days, so show the sales per day in it.
-    rates = [total / max(1, count) for total, count in zip(totals, days)]
-    highest = max(rates, default=0)
-    return "".join(BARS[math.ceil(rate / highest * len(BARS)) - 1] if rate else " " for rate in rates)
+class TextChart:
+    """Console lines of (text, style) parts: the price line, the date axis and the sales per day."""
 
+    def __init__(self, history, days, columns, rows=7, today=None):
+        self.plot = plot = Plot(history, days, (rows + 1) // 2, today)
+        self.rows = rows
+        labels = [f"{value:,}" for value in plot.axis.ticks] if plot.axis else []
+        self.margin = max(5, *map(len, labels), 0)
+        self.columns = columns - self.margin - 1
+        # The days each column stands for. In a short period several columns share a day.
+        self._days = [[] for _ in range(self.columns)]
+        for offset in range(days):
+            day = plot.start + timedelta(days=offset)
+            self._days[self._column(day)].append(day)
+        for column, group in enumerate(self._days):
+            if not group:
+                offset = round(column / (self.columns - 1) * (days - 1))
+                group.append(plot.start + timedelta(days=offset))
 
-def text_chart(history, days, columns, rows=5, today=None):
-    """Return console lines of (text, style) parts: the price line, the date axis and the sales per day."""
-    plot = Plot(history, days, today)
-    if not plot.prices:
-        return [[(f"No sales in the last {days} days", MUTED)]]
-    labels = {0: f"{plot.top:,}", rows - 1: "0"}
-    margin = max(5, len(labels[0]))
-    width = columns - margin - 1
-    lines = [[(f"{labels.get(row, ''):>{margin}} ", MUTED), (line, LINE)]
-             for row, line in enumerate(_braille_line(plot, width, rows))]
-    axis = [" "] * width
-    for day in plot.ticks:
-        label = f"{day:%m/%d}"
-        at = min(round(plot.position(day) * (width - 1)), width - len(label))
-        if not "".join(axis[max(0, at - 1):at + len(label) + 1]).strip():
-            axis[at:at + len(label)] = label
-    return [*lines, [(" " * (margin + 1) + "".join(axis), MUTED)],
-            [(f"{'Sold':>{margin}} ", MUTED), (_sales_bars(plot, width), "")]]
+    def _column(self, day):
+        # A character is two dots wide.
+        return round(self.plot.position(day) * (self.columns * 2 - 1)) // 2
+
+    def _price_rows(self):
+        width, height = self.columns * 2 - 1, self.rows * 4 - 1
+        dots = [[0] * self.columns for _ in range(self.rows)]
+        for (x1, y1), (x2, y2) in self.plot.segments(width, height):
+            steps = max(1, math.ceil(max(abs(x2 - x1), abs(y2 - y1))))
+            for step in range(steps + 1):
+                x, y = round(x1 + (x2 - x1) * step / steps), round(y1 + (y2 - y1) * step / steps)
+                dots[y // 4][x // 2] |= DOTS[x % 2][y % 4]
+        rows = [[(chr(0x2800 + cell) if cell else " ", LINE) for cell in row] for row in dots]
+        for mark, _, days in self.plot.jumps:
+            for day in days:
+                rows[0 if mark == "▲" else -1][self._column(day)] = mark, JUMP
+        return rows
+
+    def _sales_row(self):
+        # A column may stand for several days, so show the sales per day.
+        rates = [sum(self.plot.sales.get(day, 0) for day in days) / len(days) for days in self._days]
+        highest = max(rates)
+        return [(BARS[math.ceil(rate / highest * len(BARS)) - 1] if rate else " ", "") for rate in rates]
+
+    def _date_row(self):
+        row = [" "] * self.columns
+        for day in self.plot.months:
+            label = f"{day:%m/%d}"
+            at = min(self._column(day), self.columns - len(label))
+            if not "".join(row[max(0, at - 1):at + len(label) + 1]).strip():
+                row[at:at + len(label)] = label
+        return [(char, MUTED) for char in row]
+
+    def lines(self, pointed=None):
+        """Draw the chart. `pointed` is the column under the mouse."""
+        if not self.plot.line:
+            return [[(f"No sales in the last {self.plot.days} days", MUTED)]]
+        labels = {round((1 - self.plot.axis.height(value)) * (self.rows * 4 - 1)) // 4: f"{value:,}"
+                  for value in self.plot.axis.ticks}
+        labels[self.rows + 1] = "Sold"
+        lines = []
+        for number, row in enumerate((*self._price_rows(), self._date_row(), self._sales_row())):
+            if pointed is not None and pointed < self.columns:
+                row[pointed] = row[pointed][0], row[pointed][1] + POINTED
+            line, column = [(f"{labels.get(number, ''):>{self.margin}} ", MUTED)], 0
+            for style, group in groupby(row, key=lambda cell: cell[1]):
+                text = "".join(char for char, _ in group)
+                line.append((text, style, Area("chart", column)))
+                column += len(text)
+            lines.append(line)
+        return lines
+
+    def describe(self, pointed):
+        """Return the dates, prices and sales of a column."""
+        days = self._days[min(pointed, self.columns - 1)]
+        prices = [self.plot.prices[day] for day in days if day in self.plot.prices]
+        dates = "–".join(f"{day:%m/%d}" for day in dict.fromkeys((days[0], days[-1])))
+        if not prices:
+            return f"{dates} · no sales"
+        price = "–".join(f"{value:,}" for value in dict.fromkeys((min(prices), max(prices))))
+        return f"{dates} · {price} Robux · {sum(self.plot.sales.get(day, 0) for day in days):,} sold"
+
+    def describe_jumps(self):
+        """Return what the marks on the chart stand for."""
+        return " · ".join(f"{mark} {self.plot.prices[day]:,} on {day:%m/%d}" for mark, day, _ in self.plot.jumps)
 
 
 # The image is drawn without an imaging library, so it brings its own 5x7 letters.
@@ -134,7 +235,7 @@ GLYPHS = {
     "S": "0f10100e01011e", "V": "11111111110a04", "Y": "1111110a040404",
 }
 BACKGROUND, GRID, INK = (43, 45, 49), (70, 73, 80), (181, 186, 193)
-PRICE_COLOR, SALES_COLOR = (0, 176, 111), (148, 155, 164)
+PRICE_COLOR, SALES_COLOR, JUMP_COLOR = (0, 176, 111), (148, 155, 164), (255, 190, 0)
 
 
 class Canvas:
@@ -164,11 +265,11 @@ class Canvas:
                         self.fill(left, top, left + scale, top + scale, color)
             x += 6 * scale
 
-    def line(self, points, color, thickness=2.5):
-        """Draw connected segments with smooth edges."""
+    def line(self, segments, color, thickness=2.5):
+        """Draw a line of segments with smooth edges."""
         coverage = {}
         reach = thickness / 2 + 1
-        for (x1, y1), (x2, y2) in zip(points, points[1:] or points):
+        for (x1, y1), (x2, y2) in segments:
             length = (x2 - x1) ** 2 + (y2 - y1) ** 2
             for x in range(math.floor(min(x1, x2) - reach), math.ceil(max(x1, x2) + reach) + 1):
                 for y in range(math.floor(min(y1, y2) - reach), math.ceil(max(y1, y2) + reach) + 1):
@@ -191,40 +292,50 @@ class Canvas:
 
 def png_chart(history, days, today=None):
     """Return a PNG image with the price line above and the sales per day below, or None without sales."""
-    plot = Plot(history, days, today)
-    if not plot.prices:
+    plot = Plot(history, days, 6, today)
+    if not plot.line:
         return None
-    canvas = Canvas(800, 340)
-    left, right, top, bottom = 84, 780, 44, 210
-    bars_top, bars_bottom = 268, 320
+    canvas = Canvas(800, 420)
+    left, right, top, bottom = 84, 780, 68, 272
+    bars_top, bars_bottom = 344, 400
     canvas.fill(left, 20, left + 20, 24, PRICE_COLOR)
     canvas.text(left + 28, 15, "AVERAGE PRICE")
-    for value, y in ((plot.top, top), (plot.top / 2, (top + bottom) // 2), (0, bottom)):
+    for value in plot.axis.ticks:
+        y = round(bottom - plot.axis.height(value) * (bottom - top))
         canvas.fill(left, y, right, y + 1, GRID)
-        if value == int(value):
-            label = f"{int(value):,}"
-            canvas.text(left - 10 - 12 * len(label), y - 6, label)
+        label = f"{value:,}"
+        canvas.text(left - 10 - 12 * len(label), y - 6, label)
 
     def column(day):
         return left + plot.position(day) * (right - left - 1)
 
     last = 0
-    for day in plot.ticks:
+    for day in plot.months:
         label = f"{day:%m/%d}"
         x = min(round(column(day)) - 29, right - 58)
         if x > last:
-            canvas.text(x, bottom + 12, label)
+            canvas.text(x, bottom + 28, label)
             last = x + 70
-    canvas.line([(column(day), bottom - value / plot.top * (bottom - top)) for day, value in plot.prices], PRICE_COLOR)
+    canvas.line([tuple((left + x, top + y) for x, y in segment)
+                 for segment in plot.segments(right - left - 1, bottom - top)], PRICE_COLOR)
+    for mark, day, outside in plot.jumps:
+        # Triangles show where the line leaves the chart. The one for the biggest jump has its price.
+        for x in (round(column(other)) for other in outside):
+            for row in range(8):
+                y = top - 14 + row if mark == "▲" else bottom + 14 - row
+                canvas.fill(x - row, y, x + row + 1, y + 1, JUMP_COLOR)
+        x, label = round(column(day)), f"{plot.prices[day]:,}"
+        at = x + 14 if x + 14 + 12 * len(label) <= right else x - 14 - 12 * len(label)
+        canvas.text(at, top - 18 if mark == "▲" else bottom + 5, label, JUMP_COLOR)
 
-    highest = max((value for _, value in plot.sales), default=0)
+    highest = max(plot.sales.values(), default=0)
     canvas.text(left, bars_top - 24, "SOLD PER DAY")
     canvas.fill(left, bars_bottom, right, bars_bottom + 1, GRID)
     if highest:
         label = f"{highest:,}"
         canvas.text(left - 10 - 12 * len(label), bars_top, label)
     width = max(2, (right - left) // plot.days - 1)
-    for day, value in plot.sales:
+    for day, value in plot.sales.items():
         if value:
             x = min(round(column(day)), right - width)
             canvas.fill(x, bars_bottom - max(1, round(value / highest * (bars_bottom - bars_top))), x + width,
