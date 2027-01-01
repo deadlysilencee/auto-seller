@@ -1,9 +1,7 @@
-from enum import Enum
 import re
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 
-SIGNATURE = f"UGC Limiteds Seller Tool v{VERSION}"
 TITLE = r"""  ___        _        _____      _ _           
  / _ \      | |      /  ___|    | | |          
 / /_\ \_   _| |_ ___ \ `--.  ___| | | ___ _ __ 
@@ -14,11 +12,9 @@ TITLE = r"""  ___        _        _____      _ _
 """
 
 FAILED_IMAGE_URL = "https://i.ibb.co/Cs3Wvgb/7189017466763a9ed8874824aceba073.png"
-RAW_CODE_URL = "https://raw.githubusercontent.com/cofiprofim/AutoSeller/refs/heads/main/main.py"
-URL_REPOSITORY = "https://github.com/cofiprofim/AutoSeller"
+URL_REPOSITORY = "https://github.com/deadlysilencee/AutoSeller"
 
-WEBHOOK_PATTERN = re.compile(r"https?://discord.com/api/webhooks/\d+/\w+[-_]\w+")
-COLOR_CODE_PATTERN = re.compile(r"\033\[[0-9;]*m")
+WEBHOOK_PATTERN = re.compile(r"https://(?:canary\.|ptb\.)?discord(?:app)?\.com/api/webhooks/\d+/[\w-]+")
 
 ITEM_TYPES = {8: "Hat", 41: "HairAccessory", 42: "FaceAccessory", 43: "NeckAccessory",
               44: "ShoulderAccessory", 45: "FrontAccessory", 46: "BackAccessory",

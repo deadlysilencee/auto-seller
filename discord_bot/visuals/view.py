@@ -1,158 +1,398 @@
-from __future__ import annotations
-
-from discord.ui import View, button, Button
-from datetime import datetime
-import functools
-import discord
 import asyncio
+import logging
+from functools import partial
+from io import BytesIO
 
-from typing import Optional, TYPE_CHECKING
+import discord
+from discord.ui import Select, View, button, select
 
-if TYPE_CHECKING:
-    from main import AutoSeller
+from core.chart import PERIODS, png_chart
+from core.clients import RobloxError
+from .embeds import custom_embed
+from .popups import NumberPopup
 
-from discord_bot.visuals.embeds import custom_embed, loading_embed
-from discord_bot.visuals.popups import SetPricePopup
+logger = logging.getLogger(__name__)
+
+# Discord allows this many options in one menu.
+MAX_OPTIONS = 25
 
 
-class BaseView(View):
-    def __init__(self, seller: AutoSeller, channel: discord.TextChannel, ctx: discord.Message):
+class ControlPanel(View):
+    def __init__(self, seller, channel, ctx):
         super().__init__(timeout=None)
-
         self.seller = seller
         self.channel = channel
-
         self.client_message = ctx
         self.message = None
+        self.index = seller.current_index
+        self.days = PERIODS[0]
+        self.closed = asyncio.Event()
+        self._running = asyncio.Lock()
+        self._chart_key = self._chart = None
 
-    def switch_buttons_disabling(self, disabled: Optional[bool] = None):
-        for children in self.children:
-            if isinstance(children, Button):
-                children.disabled = (not children.disabled) if disabled is None else disabled
+    @property
+    def item(self):
+        if self.index <= self.seller.current_index:
+            return self.seller.items[self.index]
+        return None
 
-    async def update_message(self, embed: discord.Embed):
-        await self.message.edit(embed=embed, view=self, content=self.client_message.author.mention)
+    @property
+    def last_page(self):
+        return self.seller.last_page
 
-
-class ControlPanel(BaseView):
     async def start(self):
-        self.message = await self.channel.send(embed=self.make_embed(),
-                                               view=self,
+        embed, files = await self._content()
+        self.message = await self.channel.send(embed=embed, files=files, view=self,
                                                content=self.client_message.author.mention)
-
         self.seller.control_panel = self
+        if not self.seller.advancing:
+            self.seller.prefetch_next_item()
 
-    @staticmethod
-    def _permission_check(func):
-        @functools.wraps(func)
-        async def wrapper(self: ControlPanel, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-            if interaction.user.id != self.client_message.author.id:
-                await interaction.response.defer(ephemeral=True)
-                return await interaction.followup.send(
-                    ephemeral=True,
-                    embed=custom_embed(
-                        "No Permission",
-                        "You are not allowed to interact with buttons!"
-                    )
-                )
+    def stop(self):
+        self.closed.set()
+        super().stop()
 
-            return await func(self, interaction, button)
+    async def interaction_check(self, interaction):
+        if interaction.user.id == self.client_message.author.id:
+            return True
+        await interaction.response.send_message("Only the panel owner can use these buttons.", ephemeral=True)
+        return False
 
-        return wrapper
+    # What the panel shows
 
-    def make_embed(self) -> discord.Embed:
-        item = self.seller.current
-        
-        embed = discord.Embed(title=item.name,
-                              url=item.link,
-                              timestamp=datetime.now(),
-                              color=2469096,
-                              description=f"Sell this item for `{item.price_to_sell:,}` robux")
+    def _can_attach(self):
+        guild = getattr(self.channel, "guild", None)
+        return guild is None or self.channel.permissions_for(guild.me).attach_files
 
-        embed.add_field(name=f"Lowest Resale Price",
-                        value=f"`{item.define_lowest_resale_price()}`",
-                        inline=True)
-        embed.add_field(name=f"Latest Sale",
-                        value=f"`{item.define_latest_sale()}`",
-                        inline=True)
-        embed.add_field(name=f"RAP",
-                        value=f"`{item.define_recent_average_price()}`",
-                        inline=True)
-        
-        embed.add_field(name=f"Price", value=f"`{item.price:,}`", inline=True)
-        embed.add_field(name=f"Quantity", value=f"`{item.quantity:,}`", inline=True)
+    async def _content(self):
+        """Return the embed and a list with the chart image it shows, if there is one."""
+        embed, item = self.make_embed(), self.item
+        if item is None or not item.history:
+            return embed, []
+        if not self._can_attach():
+            embed.add_field(name="Price chart", value="Allow the bot to attach files to see it.", inline=False)
+            return embed, []
+        key = item.id, item.quoted_at, self.days
+        if key != self._chart_key:
+            self._chart_key, self._chart = key, await asyncio.to_thread(png_chart, item.history, self.days)
+        if not self._chart:
+            embed.add_field(name="Price chart", value=f"No sales in the last {self.days} days.", inline=False)
+            return embed, []
+        embed.set_image(url="attachment://chart.png")
+        return embed, [discord.File(BytesIO(self._chart), "chart.png")]
 
-        embed.set_author(name=item.creator_name, url=item.creator_link)
-        embed.set_thumbnail(url=item.thumbnail)
-
-        embed.set_footer(text=f"Viewing {self.seller.current_index + 1}/{len(self.seller.items) + 1}")
-
+    def make_embed(self):
+        embed = self._make_item_embed()
+        if self.seller.cookie_expired:
+            embed.add_field(name="Roblox cookie expired", inline=False,
+                            value="Paste a new one into Cookie in config.json. AutoSeller will continue by itself.")
         return embed
 
-    @button(label="sell", style=discord.ButtonStyle.green, emoji="💲", row=2)
-    @_permission_check
-    async def sell_button(self, interaction: discord.Interaction, _: discord.ui.Button):
-        self.switch_buttons_disabling(True)
-        await self.update_message(embed=loading_embed(f"Selling {len(self.seller.current.collectibles):,} Items"))
-        await interaction.response.defer(ephemeral=True)
-        
-        if not self.seller.selling:
-            with self.seller.selling:
-                sold_amount = await self.seller.current.sell_collectibles(
-                    skip_on_sale=self.seller.skip_on_sale,
-                    skip_if_cheapest=self.seller.skip_if_cheapest,
-                    verbose=False
-                )
+    def _update_controls(self, item, listing):
+        pending = bool(listing and listing.pending)
+        blacklisted = bool(item and item.id in self.seller.blacklist)
+        locked = item is None or pending or bool(listing and listing.completed and listing.count)
 
-                if sold_amount is None:
-                    self.seller.not_resable.add(self.seller.current.id)
+        self.sell_button.label = f"Sell for {item.price_to_sell:,}" if item and item.price_to_sell else "Sell"
+        self.sell_button.disabled = locked or blacklisted or not item.price_to_sell
+        self.price_button.disabled = locked or blacklisted
+        self.blacklist_button.label = "Allow again" if blacklisted else "Blacklist"
+        self.blacklist_button.disabled = self.skip_button.disabled = locked
+        self.unlist_button.label = "Cancel listing" if pending else "Take off sale"
+        self.unlist_button.disabled = listing.cancelled if pending else not (item and item.copies_on_sale)
+        self.refresh_button.disabled = item is None or pending
+        self.period_button.label = f"{self.days} days"
+        self.period_button.disabled = item is None or not item.history
+
+        suggestions = [] if locked or blacklisted else self.seller.price_suggestions(item)
+        self.suggestion_select.options = [
+            discord.SelectOption(label=f"{price:,} Robux", value=str(price), default=price == item.price_to_sell,
+                                 description=f"{label} · {item.compare_price(price)}")
+            for label, price in suggestions] or [discord.SelectOption(label="No suggestions")]
+        self.suggestion_select.disabled = not suggestions
+
+        self.back_button.disabled = self.index == 0
+        self.next_button.disabled = self.index >= self.last_page and not (item is None and self.seller.advance_error)
+        self.several_button.disabled = self.seller.done or self.seller.advancing
+        self.queue_button.disabled = not self.seller.queued_count
+        # The ID carries what the button did when it was drawn, so a late click cannot act on another item or price.
+        for control in (self.sell_button, self.price_button, self.blacklist_button, self.skip_button,
+                        self.unlist_button, self.refresh_button, self.suggestion_select):
+            name = getattr(control, "label", None) or "Suggestions"
+            control.custom_id = f"autoseller:{name}:{item.id if item else 'none'}"
+
+    def _make_item_embed(self):
+        item = self.item
+        listing = self.seller.listings.get(item.id) if item else None
+        self._update_controls(item, listing)
+        pending = self.seller.pending_listings
+        if item is None:
+            if self.seller.done:
+                return custom_embed("End of inventory", f"Listed {self.seller.total_sold} copies · {pending} pending")
+            if self.seller.advance_error:
+                return custom_embed("Could not load the next item", f"{self.seller.advance_error}\nUse → to retry.")
+            return custom_embed("Loading next item", f"{pending} listings pending")
+
+        price = f"{item.display_value(item.price_to_sell)} Robux" if item.price_to_sell else "not set"
+        embed = discord.Embed(title=item.name, url=item.link, color=self._color(listing),
+                              description=f"**Your price: {price}** · {item.compare_price(item.price_to_sell)}")
+        embed.add_field(name="Lowest offer", value=item.define_lowest_resale_price())
+        embed.add_field(name="Average (RAP)", value=item.define_recent_average_price())
+        embed.add_field(name="Latest daily price", value=item.define_latest_sale())
+        embed.add_field(name="Minimum price", value=item.display_value(item.price_floor))
+        embed.add_field(name="Owned copies", value=str(len(item.collectibles)))
+        embed.add_field(name="On sale now", value=str(len(item.copies_on_sale)))
+        if listing:
+            embed.add_field(name="Status", value=listing.summary[:1024], inline=False)
+        elif item.id in self.seller.blacklist:
+            embed.add_field(name="Status", value="Blacklisted", inline=False)
+        embed.set_author(name=item.creator_name, url=item.creator_link)
+        embed.set_thumbnail(url=item.thumbnail)
+        checked = f" · prices from {item.quoted_at:%H:%M}" if item.quoted_at else ""
+        embed.set_footer(text=f"Item {self.index + 1} · {self.seller.pending_item_count} to check · "
+                              f"{pending} pending{checked}")
+        return embed
+
+    @staticmethod
+    def _color(listing):
+        if listing is None:
+            return discord.Color.blurple()
+        if listing.error:
+            return discord.Color.red()
+        return discord.Color.gold() if listing.pending or listing.cancelled else discord.Color.green()
+
+    async def _render(self):
+        try:
+            embed, files = await self._content()
+            await self.message.edit(embed=embed, attachments=files, view=self)
+        except discord.NotFound:
+            if self.seller.control_panel is self:
+                self.seller.control_panel = None
+            self.stop()
+        except discord.HTTPException:
+            logger.exception("Could not update the Discord resale panel")
+
+    async def refresh(self):
+        async with self._running:
+            if not self.closed.is_set():
+                await self._render()
+
+    async def report_listing(self, interaction, item, listing):
+        if listing.error:
+            message = f"{item.name}: {listing.count} listed. {listing.error}"
+            try:
+                await interaction.followup.send(message[:2000], ephemeral=True,
+                                                allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException:
+                logger.info("Could not send the listing result for %s to Discord", item.name)
+        panel = self.seller.control_panel
+        if panel:
+            await panel.refresh()
+
+    # What the buttons do
+
+    def _matches(self, interaction, component):
+        return component is None or interaction.data.get("custom_id") == component.custom_id
+
+    async def _run(self, interaction, item, component, work):
+        """Run `work(item)` if the click still belongs to the item on screen, then redraw the panel."""
+        await interaction.response.defer(ephemeral=True)
+        async with self._running:
+            if self.closed.is_set() or item is None or item is not self.item or not self._matches(interaction, component):
+                await interaction.followup.send("The selected item has changed.", ephemeral=True)
+                return
+            try:
+                await work(item)
+            except (ValueError, RobloxError) as error:
+                await interaction.followup.send(str(error), ephemeral=True)
+            await self._render()
+
+    async def apply(self, interaction, item, action, price=None, *, component=None):
+        async def work(item):
+            applied = await self.seller.apply_action(item, action, price,
+                                                     report=partial(self.report_listing, interaction))
+            if not applied:
+                await interaction.followup.send("This item already has an action in progress or completed.", ephemeral=True)
+            elif action in ("sell", "skip", "blacklist"):
+                self.index = min(self.index + 1, self.last_page)
+        await self._run(interaction, item, component, work)
+
+    @button(label="Sell", style=discord.ButtonStyle.green, row=0)
+    async def sell_button(self, interaction, component):
+        await self.apply(interaction, self.item, "sell", component=component)
+
+    @button(label="Set price", style=discord.ButtonStyle.gray, row=0)
+    async def price_button(self, interaction, component):
+        item = self.item
+        if self.closed.is_set() or item is None or not self._matches(interaction, component):
+            await interaction.response.send_message("The selected item has changed.", ephemeral=True)
+            return
+
+        async def submit(answer, price):
+            await self.apply(answer, item, "price", price)
+        await interaction.response.send_modal(NumberPopup(
+            "Set listing price", f"Price in Robux, at least {item.display_value(item.price_floor)}", submit,
+            item.price_to_sell))
+
+    @button(label="Skip", style=discord.ButtonStyle.blurple, row=0)
+    async def skip_button(self, interaction, component):
+        await self.apply(interaction, self.item, "skip", component=component)
+
+    @button(label="Blacklist", style=discord.ButtonStyle.gray, row=0)
+    async def blacklist_button(self, interaction, component):
+        action = "unblacklist" if self.item and self.item.id in self.seller.blacklist else "blacklist"
+        await self.apply(interaction, self.item, action, component=component)
+
+    @button(label="Take off sale", style=discord.ButtonStyle.danger, row=0)
+    async def unlist_button(self, interaction, component):
+        async def work(item):
+            # While the item is being listed, this button says "Cancel listing".
+            listing = self.seller.listings.get(item.id)
+            if listing and listing.pending:
+                self.seller.cancel_listing(item)
+            else:
+                await self.seller.take_off_sale(item)
+        await self._run(interaction, self.item, component, work)
+
+    @select(placeholder="Suggested prices", options=[discord.SelectOption(label="No suggestions")], row=1)
+    async def suggestion_select(self, interaction, component):
+        await self.apply(interaction, self.item, "price", int(component.values[0]), component=component)
+
+    @button(label="←", style=discord.ButtonStyle.gray, row=2)
+    async def back_button(self, interaction, _):
+        await interaction.response.defer()
+        async with self._running:
+            if not self.closed.is_set():
+                self.index = max(0, self.index - 1)
+                await self._render()
+
+    @button(label="→", style=discord.ButtonStyle.gray, row=2)
+    async def next_button(self, interaction, _):
+        await interaction.response.defer()
+        async with self._running:
+            if not self.closed.is_set():
+                if self.item is None and self.seller.advance_error:
+                    self.seller.request_panel_advance()
                 else:
-                    self.seller.total_sold += sold_amount
+                    self.index = min(self.last_page, self.index + 1)
+                await self._render()
 
-                    if self.seller.sale_webhook and sold_amount > 0:
-                        asyncio.create_task(self.seller.send_sale_webhook(self.seller.current, sold_amount))
+    @button(label="Refresh prices", style=discord.ButtonStyle.gray, row=2)
+    async def refresh_button(self, interaction, component):
+        await self._run(interaction, self.item, component, self.seller.refresh_item)
 
-                if self.seller.save_progress:
-                    self.seller.seen.add(self.seller.current.id)
-                
-                self.seller.next_item()
-                await self.seller.update_console()
-                
-                if self.seller.done:
-                    self.switch_buttons_disabling(False)
-                    return await self.update_message(
-                        embed=custom_embed("Done", f"Successfully sold {self.seller.total_sold} limiteds"))
-        
-        self.switch_buttons_disabling(False)
-        return await self.update_message(self.make_embed())
+    @button(label="180 days", style=discord.ButtonStyle.gray, row=2)
+    async def period_button(self, interaction, _):
+        await interaction.response.defer()
+        async with self._running:
+            if not self.closed.is_set():
+                self.days = PERIODS[(PERIODS.index(self.days) + 1) % len(PERIODS)]
+                await self._render()
 
-    @button(label="set price", style=discord.ButtonStyle.gray, emoji="✏️", row=1)
-    @_permission_check
-    async def set_price_button(self, interaction: discord.Interaction, _: discord.ui.Button):
-        await interaction.response.send_modal(SetPricePopup(self))
+    @button(label="Sell several", style=discord.ButtonStyle.green, row=3)
+    async def several_button(self, interaction, _):
+        seller = self.seller
+        if self.closed.is_set() or seller.done:
+            await interaction.response.send_message("No items left to sell.", ephemeral=True)
+            return
+        limit = min(seller.batch_limit, len(seller.items) - seller.current_index + seller.pending_item_count)
+        await interaction.response.send_modal(NumberPopup(
+            "Sell several items", f"How many items, 1 to {limit}", partial(self._plan_batch, limit), min(10, limit)))
 
-    @button(label="blacklist", style=discord.ButtonStyle.gray, emoji="📃", row=1)
-    @_permission_check
-    async def next_button(self, interaction: discord.Interaction, _):
-        self.seller.blacklist.add(self.seller.current.id)
-        self.seller.next_item()
-        
-        await self.update_message(self.make_embed())
-        await interaction.response.defer(ephemeral=True)
-    
-    @button(label="stop", style=discord.ButtonStyle.danger, emoji="⛔", row=2)
-    @_permission_check
-    async def stop_button(self, *_):
-        await self.message.delete()
-        self.seller.control_panel = None
-        return None
+    async def _plan_batch(self, limit, interaction, count):
+        if not 1 <= count <= limit:
+            await interaction.response.send_message(f"Enter a number from 1 to {limit}.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            planned = await self.seller.plan_batch(count)
+        except RobloxError as error:
+            await interaction.followup.send(str(error), ephemeral=True)
+            return
+        if not planned:
+            await interaction.followup.send("No items with a price to sell. Set a price for each of them by hand.",
+                                            ephemeral=True)
+            return
+        review = BatchReview(self, [(item, item.price_to_sell) for item in planned])
+        await interaction.followup.send(embed=review.make_embed(), view=review, ephemeral=True)
 
-    @button(label="skip", style=discord.ButtonStyle.blurple, emoji="➡️", row=2)
-    @_permission_check
-    async def skip_button(self, interaction: discord.Interaction, _):
-        self.seller.seen.add(self.seller.current.id)
-        self.seller.next_item()
+    @button(label="Stop queue", style=discord.ButtonStyle.danger, row=3)
+    async def queue_button(self, interaction, _):
+        await interaction.response.defer()
+        self.seller.stop_queue()
+        await self.refresh()
 
-        await self.update_message(self.make_embed())
-        await interaction.response.defer(ephemeral=True)
-        return None
+    @button(label="Close panel", style=discord.ButtonStyle.danger, row=3)
+    async def stop_button(self, interaction, _):
+        await interaction.response.defer()
+        async with self._running:
+            if not self.closed.is_set():
+                self.seller.control_panel = None
+                self.stop()
+                await self.message.delete()
+
+
+class BatchReview(View):
+    """Lists several items with their prices. Nothing is listed on Roblox until the user confirms."""
+
+    def __init__(self, panel, entries):
+        super().__init__(timeout=600)
+        self.panel = panel
+        self.entries = entries
+        self.chosen = {item.id for item, _ in entries}
+        self.picker = None
+        if 1 < len(entries) <= MAX_OPTIONS:
+            self.picker = Select(placeholder="Items to list", min_values=0, max_values=len(entries), row=0, options=[
+                discord.SelectOption(label=item.name[:100], value=str(item.id), description=f"{price:,} Robux",
+                                     default=True) for item, price in entries])
+            self.picker.callback = self._pick
+            self.add_item(self.picker)
+
+    @property
+    def kept(self):
+        return [entry for entry in self.entries if entry[0].id in self.chosen]
+
+    def make_embed(self):
+        seller, kept = self.panel.seller, self.kept
+        copies = {item.id: len(item.eligible_copies(seller.keep_copy, seller.keep_serials)) for item, _ in kept}
+        rows = []
+        for item, price in kept:
+            amount = f" × {copies[item.id]}" if copies[item.id] > 1 else ""
+            rows.append(f"{discord.utils.escape_markdown(item.name[:40])}: **{price:,}**{amount}")
+        total = sum(price * copies[item.id] for item, price in kept)
+        embed = custom_embed(f"List {len(kept)} items?", "\n".join(rows) or "Choose at least one item.")
+        embed.set_footer(text=f"Up to {total:,} Robux before Roblox fees")
+        self.confirm_button.label = f"List {len(kept)} items"
+        self.confirm_button.disabled = not kept
+        return embed
+
+    async def _pick(self, interaction):
+        self.chosen = {int(value) for value in self.picker.values}
+        for option in self.picker.options:
+            option.default = int(option.value) in self.chosen
+        await interaction.response.edit_message(embed=self.make_embed(), view=self)
+
+    async def _close(self, interaction, text):
+        self.stop()
+        await interaction.edit_original_response(content=text, embed=None, view=None)
+
+    @button(label="List items", style=discord.ButtonStyle.green, row=1)
+    async def confirm_button(self, interaction, _):
+        await interaction.response.defer()
+        if self.is_finished():
+            return
+        kept = self.kept
+        try:
+            await self.panel.seller.sell_batch(kept, partial(self.panel.report_listing, interaction))
+        except (ValueError, RobloxError) as error:
+            await self._close(interaction, str(error))
+            return
+        await self._close(interaction, f"Added {len(kept)} items to the queue. The panel shows their progress.")
+        if self.panel.seller.control_panel:
+            self.panel.index = self.panel.last_page
+            await self.panel.refresh()
+
+    @button(label="Cancel", style=discord.ButtonStyle.gray, row=1)
+    async def cancel_button(self, interaction, _):
+        await interaction.response.defer()
+        await self._close(interaction, "Nothing was listed.")

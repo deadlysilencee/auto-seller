@@ -1,151 +1,118 @@
 import asyncio
-from os.path import basename
 import json
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
-from typing import Union, Any, Iterable, Optional, Literal
+import aiohttp
 
-from .visuals import Display
 from .constants import WEBHOOK_PATTERN
-from .clients import ClientSession
 
 
-class IgnoreNew:
-    def __set_name__(self, _, name: str) -> None:
-        self.name = f"_{name}"
-
-    def __get__(self, instance, _):
-        return getattr(instance, self.name)
-
-    def __set__(self, instance, value):
-        if getattr(instance, self.name, None):
-            return None
-
-        setattr(instance, self.name, value)
-
-
-class WithBool:
-    def __init__(self) -> None:
-        self.__bool = False
-
-    def __enter__(self):
-        self.__bool = True
-
-    def __exit__(self, *_):
-        self.__bool = False
-
-    def __bool__(self) -> bool:
-        return self.__bool
-
-    def __repr__(self) -> str:
-        return str(self.__bool)
-
-
-class AssetsLoader:
-    def __init__(self, func: callable, source: Iterable, batch_amount: Optional[int] = None):
-        self.wrapped = func
-        self.source = source
-        self.batch_amount = (batch_amount or 0)
-
-    async def load(self, *func_args, **func_kwargs):
-        tasks = [
-            asyncio.create_task(self.wrapped(s, *func_args, **func_kwargs))
-            for s in slice_list(self.source, self.batch_amount)
-        ]
-        return sum(await asyncio.gather(*tasks), [])
+def load_file(path):
+    with open(path, encoding="utf-8-sig") as source:
+        return json.load(source)
 
 
 class FileSync(set):
-    def __init__(self, filename: str) -> None:
-        self.filename = filename
-
-        items = load_file(filename)
+    def __init__(self, filename):
+        self.filename = Path(filename)
+        items = load_file(self.filename) if self.filename.exists() else []
         if not isinstance(items, list):
-            Display.exception("Invalid format type provided")
+            raise ValueError(f"Expected a list of asset IDs in {filename}")
+        super().__init__(int(item) for item in items)
 
-        super().__init__(items)
+    def _save(self, items):
+        self.filename.parent.mkdir(parents=True, exist_ok=True)
+        output = NamedTemporaryFile(mode="w", dir=self.filename.parent, delete=False)
+        path = Path(output.name)
+        try:
+            with output:
+                json.dump(sorted(items), output)
+            os.replace(path, self.filename)
+        finally:
+            path.unlink(missing_ok=True)
 
-    def __getattribute__(self, name: str) -> Union[Any, callable]:
-        attr = super().__getattribute__(name)
+    def add(self, item):
+        if item not in self:
+            self._save(self | {item})
+            super().add(item)
 
-        if (
-            attr is not None
-            and not name.startswith("_")
-            and callable(attr)
-        ):
-            def wrapper(*args, **kwargs):
-                attr(*args, **kwargs)
+    def discard(self, item):
+        if item in self:
+            self._save(self - {item})
+            super().discard(item)
 
-                with open(self.filename, "w") as f:
-                    # noinspection PyTypeChecker
-                    json.dump(list(self), f)
-
-            return wrapper
-        return attr
-
-
-def slice_list(iterable: Iterable[Any], n: int) -> Iterable[Iterable[Any]]:
-    if not n:
-        return iterable
-
-    # noinspection PyTypeChecker
-    return [iterable[i:i + n] for i in range(0, len(iterable), n)]
+    def clear(self):
+        self._save(set())
+        super().clear()
 
 
-def define_status(flag: bool) -> str:
-    return "Enabled" if flag else "Disabled"
+class CookieFile:
+    """Reads and replaces Cookie in config.json without touching the rest of the file."""
+
+    def __init__(self, filename):
+        self.filename = Path(filename)
+
+    def read(self):
+        try:
+            return load_file(self.filename).get("Cookie", "").strip()
+        except (OSError, ValueError, AttributeError):  # The user may be in the middle of saving the file.
+            return ""
+
+    def replace(self, old, new):
+        """Return False if the file holds a different cookie, for example one the user has just pasted."""
+        if self.read() != old:
+            return False
+        original = self.filename.read_bytes()
+        updated = original.replace(old.encode(), json.dumps(new)[1:-1].encode())
+        if json.loads(updated.decode("utf-8-sig")) != {**load_file(self.filename), "Cookie": new}:
+            return False
+        output = NamedTemporaryFile(dir=self.filename.parent, delete=False)
+        path = Path(output.name)
+        try:
+            with output:
+                output.write(updated)
+            os.replace(path, self.filename)
+        finally:
+            path.unlink(missing_ok=True)
+        return True
 
 
-def load_file(file_path: str) -> dict:
-    try:
-        return json.load(open(file_path, "r"))
-
-    except json.JSONDecodeError:
-        file_name = basename(file_path)
-        return Display.exception(f"Failed to decode \"{file_name}\"")
-
-    except FileNotFoundError:
-        file_name = basename(file_path)
-        return Display.exception(f"File \"{file_name}\" was not found")
-
-    except Exception as err:
-        file_name = basename(file_path)
-        return Display.exception(f"Failed to load \"{file_name}\" file: {err}")
+def define_status(flag):
+    return "on" if flag else "off"
 
 
-def define_sale_price(undercut_amount: int, undercut_type: Literal["amount", "percent"],
-                      limit_price: int, lowest_price: int) -> int:
-    def min_sale(price: int) -> int:
-        profit = price // 2
-
-        while (price // 2) >= profit:
-            price -= 1
-
-        return price + 1
-
-    if undercut_type == "amount":
-        final_price = lowest_price - undercut_amount
+def define_sale_price(undercut_amount, undercut_type, limit_price, lowest_price):
+    if undercut_type in ("robux", "amount"):
+        target = lowest_price - undercut_amount
     else:
-        final_price = round(lowest_price - (lowest_price / 100 * undercut_amount))
+        target = round(lowest_price * (100 - undercut_amount) / 100)
+        if undercut_amount:  # Rounding must not cancel the undercut on cheap items.
+            target = min(target, lowest_price - 1)
+    return max(1, limit_price, target)
 
-    final_price = min_sale(final_price)
-    return final_price if final_price > limit_price else limit_price
 
-
-async def is_webhook_exists(webhook_url: str) -> bool:
-    if not WEBHOOK_PATTERN.match(webhook_url):
+async def is_webhook_exists(url):
+    if not WEBHOOK_PATTERN.fullmatch(url):
+        return False
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
+            async with session.get(url) as response:
+                return response.status == 200
+    except (aiohttp.ClientError, asyncio.TimeoutError):
         return False
 
-    async with ClientSession() as session:
-        async with session.get(webhook_url) as response:
-            return True if (await response.json()).get("name") is not None else False
 
-
-async def check_for_update(code_url: str, _version: str) -> bool:
-    async with ClientSession() as session:
-        async with session.get(code_url) as response:
-            try:
-                version = (await response.text()).strip().split("VERSION = \"")[1].split("\"")[0]
-            except IndexError:
-                return False
-
-            return True if version != _version else False
+async def send_webhook(url, data):
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
+        for attempt in range(2):
+            async with session.post(url, json=data) as response:
+                if response.status == 429 and attempt == 0:
+                    delay = float((await response.json()).get("retry_after", 1))
+                    if 0 <= delay <= 60:
+                        await asyncio.sleep(delay)
+                        continue
+                if not 200 <= response.status < 300:
+                    raise RuntimeError(f"Discord webhook returned HTTP {response.status}")
+                return

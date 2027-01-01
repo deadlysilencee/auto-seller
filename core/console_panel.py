@@ -1,0 +1,365 @@
+"""The console side of manual selling: the item card, its menu and the listing queue."""
+import asyncio
+from functools import partial
+
+from .chart import PERIODS, text_chart
+from .clients import RobloxError
+from .console import ACCENT, BOLD, BUTTON, DIM, GREEN, RED, YELLOW, Click, NumberField, Option, pad
+from .constants import TITLE, VERSION
+from .utils import define_status
+from .visuals import Display
+
+# Picture size in console cells, and the smallest windows where it fits with the menu and messages.
+PICTURE_WIDTH, PICTURE_HEIGHT = 22, 11
+PICTURE_MIN_COLUMNS, PICTURE_MIN_LINES = 78, 30
+CARD_WIDTH = 48
+CHART_MIN_WIDTH, CHART_MAX_WIDTH, CHART_HEIGHT = 36, 74, 9
+# Typing a price takes one key too few easily, so ask before selling far below the lowest offer.
+LOW_PRICE_RATIO = 0.7
+
+
+def _beside(left, right, width):
+    """Join two blocks of lines. The left one becomes exactly `width` cells wide."""
+    height = max(len(left), len(right))
+    left, right = ([*block, *[[]] * (height - len(block))] for block in (left, right))
+    return [[*pad(a, width), *b] for a, b in zip(left, right)]
+
+
+class ConsolePanel:
+    def __init__(self, seller):
+        self.seller = seller
+        self.index = None  # None follows the current item, a number is an earlier page
+        self.days = PERIODS[0]
+        self._field = None
+        self._field_item = None
+        self._planning = False
+
+    @property
+    def console(self):
+        return self.seller.console
+
+    @property
+    def page(self):
+        return self.seller.last_page if self.index is None else min(self.index, self.seller.last_page)
+
+    @property
+    def item(self):
+        """The item on the open page, or None while the next one loads and at the end."""
+        return self.seller.items[self.page] if self.page <= self.seller.current_index else None
+
+    @property
+    def field(self):
+        item = self.item
+        if self._field is None or self._field_item is not item:
+            self._field_item = item
+            self._field = NumberField("Price", lambda: item.price_to_sell, item.price_floor or 1,
+                                      presets=lambda: self.seller.price_suggestions(item), describe=item.compare_price)
+        return self._field
+
+    def _go_back(self):
+        self.index = max(0, self.page - 1)
+
+    def _go_forward(self):
+        self.index = self.page + 1 if self.page + 1 < self.seller.last_page else None
+
+    def _next_period(self):
+        self.days = PERIODS[(PERIODS.index(self.days) + 1) % len(PERIODS)]
+
+    # What is on screen
+
+    def _status(self, item):
+        """Describe what happened to the item, as a (text, style) part, or None for a new one."""
+        listing = self.seller.listings.get(item.id)
+        if listing is None:
+            return ("  Blacklisted", YELLOW) if item.id in self.seller.blacklist else None
+        color = RED if listing.error else YELLOW if listing.cancelled else ACCENT if listing.pending else GREEN
+        return f"  {listing.summary}", color
+
+    def _chart(self, item, width):
+        button = (f" {self.days} days (P) ", BUTTON, Click("key", "p"))
+        heading = [("━ ", GREEN), ("Average price by day  ", DIM), button]
+        lines = [heading, *text_chart(item.history, self.days, width)]
+        facts = [f"Sold {item.display_value(item.quantity_sold)}"] if item.quantity_sold is not None else []
+        facts += [f"Original price {item.display_value(item.price)}"] if item.price is not None else []
+        return [*lines, [(" · ".join(facts), DIM)]] if facts else lines
+
+    def _card(self, item):
+        rows = [[(item.name, BOLD)], [(f"by {item.creator_name}", DIM)], [(item.link, DIM)], []]
+        for name, value in (
+            ("Lowest offer", item.define_lowest_resale_price()),
+            ("Average price (RAP)", item.define_recent_average_price()),
+            ("Latest daily price", item.define_latest_sale()),
+            ("Minimum price", item.display_value(item.price_floor)),
+            ("Owned copies", str(len(item.collectibles))),
+            ("On sale now", str(len(item.copies_on_sale))),
+        ):
+            rows.append([(f"{name:<20}", DIM), (f"{value:>9}", BOLD)])
+        return rows
+
+    def _layout(self, item, size):
+        """Place the picture, the facts and the chart next to each other as far as the window allows."""
+        block = self._card(item)
+        if size is None:
+            return block
+        chart_room = size.columns - 5 - CARD_WIDTH
+        picture = item.picture is not None and size.columns >= PICTURE_MIN_COLUMNS and size.lines >= PICTURE_MIN_LINES
+        if item.history:
+            # On a medium window the chart matters more for the price than the picture does.
+            if chart_room - PICTURE_WIDTH - 3 < CHART_MIN_WIDTH <= chart_room:
+                picture = False
+            if picture:
+                chart_room -= PICTURE_WIDTH + 3
+            if chart_room >= CHART_MIN_WIDTH:
+                block = _beside(block, self._chart(item, min(CHART_MAX_WIDTH, chart_room)), CARD_WIDTH + 2)
+        if picture:
+            drawing = item.picture or [[(" " * PICTURE_WIDTH, "")]] * PICTURE_HEIGHT
+            block = _beside(drawing, block, PICTURE_WIDTH + 3)
+        if item.history and chart_room < CHART_MIN_WIDTH and size.columns >= CHART_MIN_WIDTH + 8 \
+                and size.lines >= PICTURE_MIN_LINES + CHART_HEIGHT + 1:
+            block = [*block, [], *self._chart(item, min(CHART_MAX_WIDTH, size.columns - 6))]
+        return block
+
+    def view(self, size):
+        """Lines shown above the menu, as (text, style) parts. `size` is None in a plain console."""
+        seller = self.seller
+        codes = "authenticator" if seller.authenticator else "email" if seller.mailbox else "off"
+        percent = "%" if seller.under_cut_type == "percent" else " Robux"
+        lines = [[], [("  AutoSeller", ACCENT + BOLD), (f" v{VERSION}", DIM)],
+                 [(f"  Discord {seller.discord_state} · Auto 2FA {codes} · "
+                   f"Save progress {define_status(seller.save_progress)} · "
+                   f"Undercut {seller.under_cut_amount}{percent}", DIM)]]
+        if seller.cookie_expired:
+            lines += [[], [("  ! Roblox cookie expired. Paste a new one into Cookie in config.json and save it", YELLOW)]]
+        if not seller.items:
+            return [[], *([(f"  {row}", ACCENT)] for row in TITLE.splitlines()), *lines]
+        queue = [(f" · {seller.pending_listings} in the queue", ACCENT)] if seller.pending_listings else []
+        total = (f"listed so far: {seller.total_sold}", DIM)
+        item = seller.current if seller.auto_sell and not seller.done else self.item
+        if item is None or self._planning:
+            return [*lines, [], [("  ", ""), total, *queue]]
+        status = self._status(item)
+        checked = f" · prices from {item.quoted_at:%H:%M:%S}" if item.quoted_at else ""
+        return [*lines, [], *([("  ", ""), *line] for line in self._layout(item, size)), [],
+                *([[status]] if status else []),
+                [(f"  Item {self.page + 1} · {seller.pending_item_count} left to check · ", DIM), total, *queue,
+                 (checked, DIM)]]
+
+    # What the user can do
+
+    def _menu(self, item):
+        seller = self.seller
+        if item is not self.item:  # The page has just changed, and this menu is about to close.
+            return [Option("wait", "Loading", enabled=False)]
+        listing = seller.listings.get(item.id)
+        later = [Option("stop", "Stop the queue", f"{seller.queued_count} items stay unlisted")] \
+            if seller.queued_count else []
+        later.append(Option("quit", "Exit"))
+        if listing and listing.pending:
+            if listing.cancelled:
+                return [Option("wait", "Stopping after this copy", enabled=False), *later]
+            return [Option("cancel", "Cancel listing",
+                           "stops after the current copy" if listing.started else "it has not started yet"), *later]
+        on_sale = len(item.copies_on_sale)
+        unlist = [Option("unlist", "Take off sale", f"{on_sale} on sale, all of them")] if on_sale else []
+        refresh = Option("refresh", "Refresh prices")
+        if listing and listing.completed and listing.count:
+            return [*unlist, refresh, *later]
+        if item.id in seller.blacklist:
+            return [Option("unblacklist", "Remove from the blacklist"), *unlist, *later]
+        field = self.field
+        copies = len(item.eligible_copies(seller.keep_copy, seller.keep_serials))
+        ready = not field.problem
+        again = "Try again" if listing and listing.error else "Sell"
+        options = [Option("sell", f"{again} for {field.number:,} Robux" if ready else again,
+                          (f"up to {copies} copies" if copies > 1 else "") if ready else field.problem, ready)]
+        if not self.console.live:  # The live console has the price field instead.
+            options.append(Option("price", "Set price"))
+        options += [
+            Option("blacklist", "Blacklist", "never offer this item again"),
+            Option("skip", "Skip", "hide until you reset progress" if seller.save_progress else ""),
+        ]
+        if item is seller.current and not seller.done:
+            options.append(Option("several", "Sell several items", "check the list before it starts"))
+        return [*options, *unlist, refresh, *later]
+
+    def _end_menu(self):
+        seller = self.seller
+        failed = [item for item in seller.items if (entry := seller.listings.get(item.id)) and entry.error]
+        pending = seller.pending_listings
+        options = [Option("finish", "Finish", f"waits for {pending} listings" if pending else "")]
+        if failed:
+            options.append(Option("retry", "Try failed listings again", f"{len(failed)} items"))
+        if seller.queued_count:
+            options.append(Option("stop", "Stop the queue", f"{seller.queued_count} items stay unlisted"))
+        return options
+
+    async def _report(self, item, listing):
+        if self.seller.control_panel:
+            await self.seller.control_panel.refresh()
+
+    async def _save_price(self, item):
+        """Keep the number typed for the item, so that it survives leaving the page."""
+        if self._field_item is item and self._field and self._field.edited and not self._field.problem:
+            await self.seller.apply_action(item, "price", self._field.number, report=self._report)
+        self._field = None
+
+    async def _confirm_exit(self):
+        """Ask what to do with unfinished listings. Return "quit", or None to stay."""
+        pending = self.seller.pending_listings
+        if not pending:
+            return "quit"
+        answer = await self.console.choose(f"{pending} listings are not finished", [
+            Option("wait", "Finish them, then exit"),
+            Option("drop", "Exit now", "the current copy finishes, the rest stays unlisted"),
+            Option("stay", "Keep working"),
+        ], keys={"esc": "stay"})
+        if answer == "drop":
+            self.seller.cancel_all()
+        return None if answer == "stay" else "quit"
+
+    async def _sell(self, item):
+        number, lowest = self.field.number, item.lowest_resale_price
+        if self.console.live and lowest and number < lowest * LOW_PRICE_RATIO:
+            if await self.console.choose(f"Sell for {number:,} Robux? The lowest offer is {lowest:,}", [
+                Option("no", "No, change the price"), Option("yes", f"Yes, sell for {number:,}")], keys={"esc": "no"},
+            ) != "yes":
+                return
+        await self._save_price(item)
+        if await self.seller.apply_action(item, "sell", report=self._report):
+            self._after(item)
+
+    def _after(self, item):
+        """Go on to the next page once the item is dealt with."""
+        if self.index is not None:
+            self._go_forward()
+
+    async def _sell_several(self):
+        seller = self.seller
+        ahead = len(seller.items) - seller.current_index + seller.pending_item_count
+        limit = min(seller.batch_limit, ahead)
+        count = await self.console.ask_number("Sell several items in a row",
+                                              NumberField("How many", min(10, limit), 1, limit))
+        if count is None:
+            return
+        self._planning, found, stop = True, 0, asyncio.Event()
+
+        def progress(number):
+            nonlocal found
+            found = number
+        try:
+            with self.console.busy(lambda: f"Checking prices: {found} of {count}", stop):
+                planned = await seller.plan_batch(count, stop, progress)
+            if not planned:
+                Display.info("No items with a price to sell. Set a price for each of them by hand")
+                return
+            await self._confirm_batch([(item, item.price_to_sell) for item in planned])
+        finally:
+            self._planning = False
+
+    async def _confirm_batch(self, entries):
+        chosen = {item.id for item, _ in entries}
+        switches = {item.id: partial(chosen.symmetric_difference_update, {item.id}) for item, _ in entries}
+
+        def options():
+            kept = [(item, price) for item, price in entries if item.id in chosen]
+            copies = {item.id: len(item.eligible_copies(self.seller.keep_copy, self.seller.keep_serials))
+                      for item, _ in entries}
+            total = sum(price * copies[item.id] for item, price in kept)
+            rows = [Option(switches[item.id],
+                           f"[{'x' if item.id in chosen else ' '}] {item.name[:36]:<36} {price:>10,}",
+                           f"{f'{copies[item.id]} copies, ' if copies[item.id] > 1 else ''}{item.compare_price(price)}")
+                    for item, price in entries]
+            return [Option("list", f"List {len(kept)} items", f"up to {total:,} Robux before Roblox fees", bool(kept)),
+                    Option("cancel", "Cancel"), *rows]
+
+        answer = await self.console.choose("List these items? Enter on an item leaves it out", options,
+                                           keys={"esc": "cancel"})
+        if answer == "list":
+            await self.seller.sell_batch([entry for entry in entries if entry[0].id in chosen], self._report)
+
+    async def _run_choice(self, item, choice):
+        seller = self.seller
+        if choice == "sell":
+            await self._sell(item)
+        elif choice == "price":
+            number = await self.console.ask_number("New price in Robux", self.field)
+            self._field = None
+            if number is not None and await seller.apply_action(item, "price", number, report=self._report):
+                Display.info(f"{item.name}: your price is now {number:,}")
+        elif choice == "several":
+            await self._save_price(item)
+            await self._sell_several()
+        elif choice == "cancel":
+            seller.cancel_listing(item)
+        elif choice == "stop":
+            seller.stop_queue()
+        elif choice == "refresh":
+            with self.console.busy("Checking prices"):
+                await seller.refresh_item(item)
+            self._field = None
+        elif choice == "unlist":
+            with self.console.busy(f"Taking {item.name} off sale"):
+                await seller.take_off_sale(item)
+        else:
+            if await seller.apply_action(item, choice, report=self._report) and choice != "unblacklist":
+                self._after(item)
+
+    async def _open_page(self):
+        """Show the open page and return the user's choice, or None if the page has changed."""
+        seller, changed = self.seller, self.seller.item_changed
+        browse = {"left": "left"} if self.page > 0 else {}
+        if self.page < seller.last_page:
+            browse["right"] = "right"
+        if self.item:
+            return await self.console.choose(
+                f"What do you want to do with {self.item.name}?", lambda item=self.item: self._menu(item), field=self._usable_field,
+                keys={**browse, "p": self._next_period}, until=changed if self.index is None else None)
+        if seller.done:
+            return await self.console.choose("No items left", self._end_menu, keys=browse)
+        if seller.advance_error:
+            return await self.console.choose(f"Could not load the next item: {seller.advance_error}", [
+                Option("reload", "Try again"), Option("quit", "Exit")], keys=browse, until=changed)
+        with self.console.busy("Loading the next item"):
+            await asyncio.wait([seller._advance_task])
+        return None
+
+    def _usable_field(self):
+        """Return the price field, unless the price of this item can no longer change."""
+        if self.item is None:
+            return None
+        listing = self.seller.listings.get(self.item.id)
+        locked = listing and (listing.pending or (listing.completed and listing.count))
+        return None if locked or self.item.id in self.seller.blacklist else self.field
+
+    async def run(self):
+        """Offer items one by one. Return False if the user exits early."""
+        while True:
+            item = self.item
+            choice = await self._open_page()
+            if item is not self.item:  # Discord has moved on, so the choice was made for another item.
+                continue
+            try:
+                if choice == "finish":
+                    return True
+                if choice == "quit":
+                    if await self._confirm_exit():
+                        return False
+                elif choice in ("left", "right"):
+                    if item:
+                        await self._save_price(item)
+                    self._go_back() if choice == "left" else self._go_forward()
+                elif choice == "reload":
+                    self.seller.request_panel_advance()
+                elif choice == "retry":
+                    for failed in self.seller.items:
+                        if (listing := self.seller.listings.get(failed.id)) and listing.error:
+                            await self.seller.apply_action(failed, "sell", report=self._report)
+                elif choice:
+                    if item:
+                        await self._run_choice(item, choice)
+                    else:
+                        self.seller.stop_queue()
+            except (ValueError, RobloxError) as error:
+                Display.error(f"{item.name}: {error}" if item else str(error))
+            if choice and self.seller.control_panel:
+                await self.seller.control_panel.refresh()

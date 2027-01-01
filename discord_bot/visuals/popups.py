@@ -1,32 +1,19 @@
-from __future__ import annotations
-
-from discord.ui import Modal, TextInput
 import discord
-
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from .view import ControlPanel
+from discord.ui import Modal, TextInput
 
 
-class SetPricePopup(Modal, title="New Price Set"):
-    def __init__(self, view: ControlPanel):
-        super().__init__(timeout=None)
+class NumberPopup(Modal):
+    """Asks for a whole number and passes it to `submit(interaction, number)`."""
 
-        self.view = view
-
-    new_price = TextInput(
-        style=discord.TextStyle.short,
-        label="Price Set",
-        required=True,
-        max_length=1000,
-        placeholder="Paste here a price to sell this item"
-    )
+    def __init__(self, title, label, submit, default=None):
+        super().__init__(title=title)
+        self.submit = submit
+        self.number = TextInput(label=label, max_length=9, default=str(default) if default is not None else None)
+        self.add_item(self.number)
 
     async def on_submit(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True)
-
-        if self.new_price.value.isdigit() and int(self.new_price.value) > 0:
-            self.view.seller.current.price_to_sell = int(self.new_price.value)
-
-        await self.view.update_message(self.view.make_embed())
+        value = self.number.value.strip()
+        if not value.isdecimal():
+            await interaction.response.send_message("Enter a whole number.", ephemeral=True)
+            return
+        await self.submit(interaction, int(value))

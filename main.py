@@ -1,536 +1,648 @@
-from __future__ import annotations
-
-import sys
+import asyncio
+import logging
 import os
-
-__import__("warnings").filterwarnings("ignore")
+import shutil
+import struct
+import zlib
+from collections import deque
+from contextlib import aclosing
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
 
 try:
+    import aiohttp
     import discord
-    import aioconsole
-    import asyncio
-    from random import random
-    from rgbprint import Color
-    from datetime import datetime
-    from traceback import format_exc
-    from pypresence import AioPresence, DiscordNotFound
+    from pypresence import AioPresence
+    from pypresence.exceptions import PyPresenceException
 
-    from typing import List, Optional, Any, Union, AsyncGenerator, Iterable, TYPE_CHECKING
-    from discord.errors import LoginFailure
-    from asyncio import Task
-    if TYPE_CHECKING:
-        from .discord_bot.visuals.view import ControlPanel
-
-    from core.instances import *
-    from core.main_tools import *
-    from core.clients import *
-    from core.visuals import *
-    from core.detection import *
-    from core.utils import *
-    from core.constants import VERSION, RAW_CODE_URL, ITEM_TYPES, PRESENCE_BOT_ID, URL_REPOSITORY
+    from core.clients import AccountError, Auth, RobloxError
+    from core.console import ConsoleExit, Option, PlainConsole, create_console
+    from core.console_panel import PICTURE_HEIGHT, PICTURE_WIDTH, ConsolePanel
+    from core.constants import PRESENCE_BOT_ID, URL_REPOSITORY
+    from core.detection import get_assets_thumbnails, get_items_details, get_resellable_ids, get_user_inventory
+    from core.instances import Item
+    from core.main_tools import BuyChecker, ConfigLoader
+    from core.picture import render
+    from core.utils import CookieFile, FileSync, load_file, send_webhook
+    from core.visuals import Display
     from discord_bot import start as discord_bot_start
+except ModuleNotFoundError as error:
+    raise SystemExit(f"Missing {error.name}. Run: python -m pip install -r requirements.txt") from error
 
-    os.system("cls" if os.name == "nt" else "clear")
-except ModuleNotFoundError:
-    import traceback
-    print(traceback.format_exc())
-    install = input("Uninstalled modules found, do you want to install them? Y/n: ").lower() == "y"
+ROOT = Path(__file__).resolve().parent
+# Prices of an item that was loaded in advance are checked again after this time.
+QUOTE_LIFETIME = timedelta(minutes=1)
+logger = logging.getLogger(__name__)
 
-    if install:
-        print("Installing modules now...")
-        print("hi")
-        os.system("pip uninstall pycord")
-        os.system("pip install aiohttp rgbprint discord.py aioconsole pypresence")
-        print("Successfully installed required modules.")
-    else:
-        print("Aborting installing modules.")
 
-    input("Press \"enter\" to exit...")
-    sys.exit(1)
+@dataclass
+class Listing:
+    """Progress of listing one item. Listings run one at a time, in the order they were requested."""
+    pending: bool = True
+    started: bool = False
+    cancelled: bool = False
+    count: int = 0
+    error: str | None = None
 
-__all__ = ("AutoSeller",)
+    @property
+    def queued(self):
+        return self.pending and not self.started
+
+    @property
+    def completed(self):
+        return not self.pending and not self.error and not self.cancelled
+
+    @property
+    def summary(self):
+        if self.queued:
+            return "Waiting in the queue"
+        if self.pending:
+            return f"Stopping after this copy, {self.count} listed" if self.cancelled else f"Listing now, {self.count} done"
+        if self.error:
+            return f"{f'{self.count} listed, then failed' if self.count else 'Not listed'}: {self.error}"
+        if self.cancelled:
+            return f"Cancelled, {self.count} listed"
+        return f"Listed {self.count} copies" if self.count else "No copies needed listing"
 
 
 class AutoSeller(ConfigLoader):
-    __slots__ = ("config", "_items", "auth", "buy_checker", "blacklist",
-                 "seen", "not_resable", "current_index", "done",
-                 "total_sold", "selling", "loaded_time", "control_panel")
+    cookie_check_interval = 2
+    batch_limit = 50
 
-    def __init__(self,
-                 config: dict,
-                 blacklist: FileSync,
-                 seen: FileSync,
-                 not_resable: FileSync) -> None:
+    def __init__(self, config, blacklist, seen, console=None, cookie_file=None):
         super().__init__(config)
-        
-        self.config = config
-
-        self._items = dict()
-        self.auth = Auth(config.get("Cookie", "").strip())
-        self.buy_checker = BuyChecker(self)
-
+        self.console = console or PlainConsole()
+        self.discord_state = "connecting" if self.discord_bot else "off"
+        self.auth = Auth((os.environ.get("ROBLOX_COOKIE") or config.get("Cookie", "")).strip(),
+                         self.mailbox, self.authenticator)
+        self.cookie_file = cookie_file
+        self.cookie_expired = False
+        self._closing = False
+        if cookie_file:
+            self.auth.save_cookie = self._save_cookie
+            self.auth.find_cookie = self._wait_for_cookie
         self.blacklist = blacklist
         self.seen = seen
-        self.not_resable = not_resable
-
-        if self.presence_enabled:
-            self.rich_presence = AioPresence(PRESENCE_BOT_ID)
-
+        self._items = {}
+        self._pending_items = deque()
+        self._advance_pending = False
+        self.advance_error = None
+        self._advance_task = None
+        self._prefetch_task = None
+        self._listing_lock = asyncio.Lock()
+        self._listing_tasks = set()
+        self._side_tasks = set()
+        self.listings = {}
         self.current_index = 0
         self.done = False
         self.total_sold = 0
-        self.selling = WithBool()
-        self.loaded_time: datetime = None
-        self.control_panel: ControlPanel = None
+        self.loaded_time = None
+        self.control_panel = None
+        self.console_panel = ConsolePanel(self)
+        self.rich_presence = None
+        self.action_lock = asyncio.Lock()
+        self.item_changed = asyncio.Event()
 
     @property
-    def items(self) -> List[Item]:
+    def items(self):
         return list(self._items.values())
 
     @property
-    def current(self) -> Item:
+    def current(self):
         return self.items[self.current_index]
 
-    def get_item(self, _id: int, default: Optional[Any] = None) -> Union[Item, Any]:
-        return self._items.get(_id, default)
+    @property
+    def pending_item_count(self):
+        return len(self._pending_items)
 
-    def add_item(self, item: Item) -> Item:
-        self._items.update({item.id: item})
-        return item
+    @property
+    def advancing(self):
+        return self._advance_pending
 
-    def remove_item(self, _id: int) -> Item:
-        return self._items.pop(_id)
+    @property
+    def last_page(self):
+        """Index of the last page a panel can open. It is past the current item while the next one loads, and at the end."""
+        return self.current_index + int(self.advancing or self.done)
 
-    def next_item(self, *, step_index: int = 1) -> None:
-        self.current_index = (self.current_index + 1) % len(self.items)
+    @property
+    def queued_count(self):
+        return sum(listing.queued for listing in self.listings.values())
 
-        if self.presence_enabled:
-            asyncio.create_task(self.update_presence())
+    @property
+    def pending_listings(self):
+        return sum(listing.pending for listing in self.listings.values())
 
-        if not self.current_index:
-            self.done = True
+    def price_suggestions(self, item):
+        return item.price_suggestions(self.under_cut_amount, self.under_cut_type)
 
-        self.fetch_item_info(step_index=step_index)
+    def get_item(self, asset_id):
+        return self._items.get(asset_id)
 
-    async def update_presence(self) -> None:
-        easter_egg = random() < 0.3
+    async def _load_items(self):
+        Display.info("Loading inventory")
+        ids = await get_user_inventory(self.auth)
+        ids = [asset_id for asset_id in ids if asset_id not in self.blacklist
+               and not (self.save_progress and asset_id in self.seen)]
+        details = await get_items_details(ids, self.auth)
+        limiteds = [item for item in details.values() if item.get("collectibleItemId")
+                    and {"Collectible", "Limited", "LimitedUnique"}.intersection(item.get("itemRestrictions") or ())
+                    and item["creatorTargetId"] not in self.creators_blacklist]
+        allowed = await get_resellable_ids(limiteds, self.auth)
+        images = await get_assets_thumbnails(sorted(allowed), self.auth)
+        candidates = [Item(item, self.auth, images.get(int(item["id"]))) for item in limiteds
+                      if int(item["id"]) in allowed]
+        key = {"name": "name", "creator": "creator_name", "price": "price"}[self.sort_items_by]
+        self._pending_items = deque(sorted(candidates, key=lambda item: (
+            getattr(item, key) is None, getattr(item, key), item.id)))
+        Display.info(f"Found {self.pending_item_count} resale candidates. Checking the first eligible item.")
+        await self._load_next_eligible_item()
+        self.loaded_time = datetime.now(timezone.utc)
 
-        await self.rich_presence.update(
-            state=f"{self.current_index + 1} out of {len(self.items)}",
-            details=f"Selling {self.current.name} limited",
-            large_image=self.current.thumbnail if not easter_egg else "https://cdn.discordapp.com/avatars/1284536257958903808/fa4fba77caa6cc68f2972e2ea33e67a5.png?size=4096",
-            large_text=f"{self.current.name} limited" if not easter_egg else "Pisun easter egg (3% chance)",
-            small_image="https://cdn.discordapp.com/app-assets/1005469189907173486/1025422070600978553.png?size=160",
-            small_text="Roblox",
-            buttons=[{"url": self.current.link, "label": "Selling Item"},
-                     {"url": URL_REPOSITORY, "label": "Use Tool Yourself"}],
-            start=int(self.loaded_time.timestamp())
-        )
+    async def _load_next_eligible_item(self):
+        while self._pending_items:
+            item = self._pending_items[0]
+            await item.fetch_collectibles()
+            if item.eligible_copies(self.keep_copy, self.keep_serials):
+                await item.prepare(self.under_cut_amount, self.under_cut_type)
+                self._items[item.id] = self._pending_items.popleft()
+                if self.console.live and (urlsplit(item.thumbnail).hostname or "").endswith(".rbxcdn.com"):
+                    item.picture = []
+                    self._run_aside(self._load_picture(item))
+                return True
+            self._pending_items.popleft()
+        return False
 
-    async def filter_non_resable(self):
-        if (self.current_index + 2) % 30 or not self.current_index:
-            return None
-
-        async with self.auth.post(
-            "apis.roblox.com/marketplace-items/v1/items/details",
-            json={"itemIds": [i.item_id for i in self.items[self.current_index:30]]}
-        ) as response:
-            for item_details in await response.json():
-                item_id = item_details["itemTargetId"]
-
-                if item_details["resaleRestriction"] == 1:
-                    self.not_resable.add(item_id)
-                    self.remove_item(item_id)
-
-    def fetch_item_info(self, *, step_index: int = 1) -> Optional[Iterable[Task]]:
+    async def _update_presence(self):
+        if self.rich_presence is None:
+            return
         try:
-            item = self.items[self.current_index + step_index]
-        except IndexError:
-            return None
+            await self.rich_presence.update(
+                state=f"Item {self.current_index + 1} · {self.pending_item_count} to check",
+                details=f"Selling {self.current.name}", large_image=self.current.thumbnail,
+                buttons=[{"url": self.current.link, "label": "Selling Item"},
+                         {"url": URL_REPOSITORY, "label": "AutoSeller"}],
+                start=int(self.loaded_time.timestamp()),
+            )
+        except (OSError, PyPresenceException, asyncio.TimeoutError):
+            self.rich_presence = None
+            Display.info("Discord Rich Presence disconnected")
 
-        return (
-            asyncio.create_task(item.fetch_sales(save_sales=False)),
-            asyncio.create_task(item.fetch_resales(save_resales=False)),
-            asyncio.create_task(self.filter_non_resable())
-        )
+    def _save_cookie(self, old, new):
+        try:
+            saved = self.cookie_file.replace(old, new)
+        except OSError as error:
+            Display.error(f"Roblox renewed the cookie, but config.json could not be updated ({type(error).__name__})")
+            return
+        if saved:
+            Display.success("Roblox renewed the cookie. Saved it to config.json")
+        else:
+            Display.error("Roblox renewed the cookie for this run only, because config.json holds a different one")
 
-    def sort_items(self, _type: str) -> None:
-        self._items = dict(sorted(self._items.items(), key=lambda x: getattr(x[1], _type)))
+    async def _wait_for_cookie(self, rejected):
+        """Return a cookie the user saves in config.json while AutoSeller is running, or None when it closes."""
+        Display.error("The Roblox cookie has expired. Paste a new one into Cookie in config.json and save the file. "
+                      "AutoSeller will continue by itself")
+        self._set_cookie_expired(True)
+        try:
+            while not self._closing:
+                cookie = self.cookie_file.read()
+                if cookie and cookie not in rejected:
+                    return cookie
+                await asyncio.sleep(self.cookie_check_interval)
+        finally:
+            self._set_cookie_expired(False)
+
+    def _run_aside(self, work):
+        task = asyncio.create_task(work)
+        self._side_tasks.add(task)
+        task.add_done_callback(self._side_tasks.discard)
+
+    async def _load_picture(self, item):
+        """Draw the thumbnail for the console. A missing picture never affects selling."""
+        try:
+            # Thumbnails are public, so this request carries no Roblox cookie.
+            async with self.auth.session.get(item.thumbnail) as response:
+                response.raise_for_status()
+                if (response.content_length or 0) > 1_000_000:
+                    raise ValueError("Thumbnail is too large")
+                data = await response.read()
+            item.picture = await asyncio.to_thread(render, data, PICTURE_WIDTH, PICTURE_HEIGHT)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, struct.error, zlib.error) as error:
+            logger.info("No picture for %s (%s)", item.name, type(error).__name__)
+            item.picture = None
+
+    def _set_cookie_expired(self, expired):
+        self.cookie_expired = expired
+        if self.control_panel and not self._closing:
+            # Not awaited: the panel may itself be waiting for the action that needs the cookie.
+            self._run_aside(self.control_panel.refresh())
+
+    async def _run_service(self, name, service):
+        """Run an optional service whose failure must not stop selling."""
+        try:
+            await service()
+        except (discord.DiscordException, aiohttp.ClientError, OSError) as error:
+            Display.error(f"{name} is off: {error or type(error).__name__}")
+        except Exception:
+            logger.exception("%s stopped unexpectedly", name)
+
+    async def _run_discord_bot(self):
+        try:
+            await discord_bot_start(self)
+        finally:
+            self.discord_state = "off"
 
     async def start(self):
-        await asyncio.gather(self.auth.fetch_csrf_token(),
-                             self.handle_exceptions())
+        with self.console.session(self.console_panel.view):
+            await self._run()
 
-        Display.info("Checking cookie to be valid")
-        if await self.auth.fetch_user_info() is None:
-            return Display.exception("Invalid cookie provided")
-
-        Display.info("Checking premium owning")
-        if not await self.auth.fetch_premium():
-            return Display.exception("You dont have premium to sell limiteds")
-
-        await self._load_items()
-        self.sort_items("name")
-
-        if self.presence_enabled:
-            try:
-                await self.rich_presence.connect()
-                await self.update_presence()
-            except DiscordNotFound:
-                return Display.exception("Could find Discord running to show presence")
-
+    async def _run(self):
         try:
-            async with self:
-                tasks = (
-                    discord_bot_start(self) if self.discord_bot else None,
-                    self.buy_checker.start() if self.buy_webhook else None,
-                    self.auth.csrf_token_updater(),
-                    self.start_selling()
-                )
-                await asyncio.gather(*filter(None, tasks))
-        except LoginFailure:
-            return Display.exception("Invalid discord token provided")
-        except:
-            return Display.exception(f"Unknown error occurred:\n\n{format_exc()}")
+            if not self.auth.cookie:
+                raise ValueError("Set ROBLOX_COOKIE or Cookie in config.json before starting AutoSeller")
+            with self.console.busy("Checking settings"):
+                await self.validate_config()
+            with self.console.busy("Loading your inventory"):
+                await self.auth.fetch_user_info()
+                await self._load_items()
+            if not self.items:
+                Display.info("No eligible copies after inventory, progress and resale filters")
+                if self.save_progress and self.seen:
+                    await self._ask_reset()
+                return
+
+            if self.presence_enabled:
+                try:
+                    self.rich_presence = AioPresence(PRESENCE_BOT_ID)
+                    await asyncio.wait_for(self.rich_presence.connect(), timeout=5)
+                    await self._update_presence()
+                except (OSError, PyPresenceException, asyncio.TimeoutError):
+                    self.rich_presence = None
+                    Display.info("Discord Rich Presence unavailable. Continuing in console.")
+
+            services = []
+            if self.buy_webhook:
+                services.append(asyncio.create_task(self._run_service("Purchase checker", BuyChecker(self).start)))
+            if self.discord_bot:
+                services.append(asyncio.create_task(self._run_service("Discord bot", self._run_discord_bot)))
+            try:
+                await self.start_selling()
+            finally:
+                for service in services:
+                    service.cancel()
+                await asyncio.gather(*services, return_exceptions=True)
+        finally:
+            self._closing = True
+            self.cancel_all()
+            try:
+                navigation = [task for task in (self._advance_task, self._prefetch_task, *self._side_tasks) if task]
+                for task in navigation:
+                    task.cancel()
+                with self.console.busy("Finishing the current copy. Press Ctrl+C to stop at once"
+                                       if self.pending_listings else "Closing"):
+                    await asyncio.gather(*navigation, *self._listing_tasks, return_exceptions=True)
+            finally:
+                await self.auth.close_session()
+
+    def prefetch_next_item(self):
+        if self._prefetch_task is None and self._pending_items and not self.done \
+                and len(self._items) == self.current_index + 1:
+            self._prefetch_task = asyncio.create_task(self._load_next_eligible_item())
+
+    async def _load_position(self, position):
+        """Load items until the one at `position` is available. Return False if the inventory ends before it."""
+        while len(self._items) <= position:
+            # Only one task loads items at a time. It goes on if the caller is cancelled, so no item gets lost.
+            if self._prefetch_task is None:
+                self._prefetch_task = asyncio.create_task(self._load_next_eligible_item())
+            task = self._prefetch_task
+            try:
+                if not await asyncio.shield(task):
+                    return False
+            finally:
+                if task.done() and self._prefetch_task is task:
+                    self._prefetch_task = None
+        return True
+
+    async def _renew_quote(self, item):
+        """Check prices again if the item was loaded long before it is shown."""
+        if item.quoted_at and datetime.now() - item.quoted_at > QUOTE_LIFETIME:
+            try:
+                await item.prepare(self.under_cut_amount, self.under_cut_type)
+            except RobloxError as error:
+                Display.error(f"{item.name}: could not update prices ({error})")
+
+    async def _advance(self):
+        try:
+            position = self.current_index + 1
+            # Items sold as part of a series are already in the queue.
+            while (loaded := await self._load_position(position)) and self.items[position].id in self.listings:
+                position += 1
+            if loaded:
+                await self._renew_quote(self.items[position])
+                self.current_index = position
+            else:
+                self.current_index = position - 1
+                self.done = True
+            self._advance_pending = False
+            self.advance_error = None
+            if loaded:
+                if not self.auto_sell:
+                    self.prefetch_next_item()
+                await self._update_presence()
+        finally:
+            self.item_changed.set()
+            self.item_changed = asyncio.Event()
+
+    def request_panel_advance(self):
+        if self._advance_pending and (self._advance_task is None or self._advance_task.done()):
+            self.advance_error = None
+            self._advance_task = asyncio.create_task(self._advance_panel())
+
+    async def _advance_panel(self):
+        try:
+            if self._advance_pending:
+                await self._advance()
+        except RobloxError as error:
+            self.advance_error = str(error)
+        except Exception:
+            logger.exception("Could not load the next resale item")
+            self.advance_error = "Could not load the next item. Try again."
+        if self.control_panel:
+            await self.control_panel.refresh()
+
+    async def _list_item(self, item, listing):
+        async with self._listing_lock:
+            if listing.cancelled:
+                return
+            listing.started = True
+            try:
+                async with aclosing(item.sell_collectibles(
+                    keep_copy=self.keep_copy, keep_serials=self.keep_serials,
+                    skip_on_sale=self.skip_on_sale, skip_if_cheapest=self.skip_if_cheapest,
+                    cancelled=lambda: listing.cancelled,
+                )) as copies:
+                    async for copy in copies:
+                        self.total_sold += 1
+                        listing.count += 1
+                        Display.success(f"Listed {item.name} ({copy.instance_id}) for {item.price_to_sell} Robux")
+            finally:
+                if listing.count and self.sale_webhook:
+                    await self.send_sale_webhook(item, listing.count)
+            if listing.cancelled:
+                return
+            if self.save_progress and item.eligible_copies(self.keep_copy, self.keep_serials):
+                self.seen.add(item.id)
+
+    async def _list_in_background(self, item, listing, report):
+        try:
+            await self._list_item(item, listing)
+        except (ValueError, RobloxError) as error:
+            listing.error = str(error)
+            if isinstance(error, AccountError):
+                self.stop_queue(f"the queue stopped at {item.name}")
+        except Exception:
+            logger.exception("Could not finish listing %s", item.name)
+            listing.error = "Could not finish listing. Check your listings before retrying."
+        finally:
+            listing.pending = False
+        if not listing.started:
+            return
+        if listing.error:
+            Display.error(f"{item.name}: {listing.error}")
+        elif listing.cancelled:
+            Display.info(f"{item.name}: stopped after {listing.count} listed")
+        elif not listing.count:
+            Display.info(f"{item.name}: no copies needed listing")
+        await report(item, listing)
+
+    def _track_listing(self, work):
+        task = asyncio.create_task(work)
+        self._listing_tasks.add(task)
+        task.add_done_callback(self._listing_tasks.discard)
+        return task
+
+    def _queue_listing(self, item, report):
+        listing = self.listings[item.id] = Listing()
+        self._track_listing(self._list_in_background(item, listing, report))
+
+    async def _list_now(self, item):
+        """List the item and wait for it. Leaving the program stops the wait, but not the copy being listed."""
+        listing = self.listings[item.id] = Listing()
+        task = self._track_listing(self._list_item(item, listing))
+        try:
+            await asyncio.shield(task)
+        except (ValueError, RobloxError) as error:
+            listing.error = str(error)
+            raise
+        finally:
+            if task.done():
+                listing.pending = False
+
+    def cancel_listing(self, item):
+        """Cancel a queued listing, or stop a running one after the current copy. Return False if neither applies."""
+        listing = self.listings.get(item.id)
+        if not listing or not listing.pending or listing.cancelled:
+            return False
+        listing.cancelled = True
+        if not listing.started:
+            listing.pending = False
+            Display.info(f"{item.name}: listing cancelled")
+        return True
+
+    def stop_queue(self, reason=None):
+        """Cancel every listing that has not started. Return how many there were."""
+        queued = [listing for listing in self.listings.values() if listing.queued]
+        for listing in queued:
+            listing.cancelled, listing.pending, listing.error = True, False, reason
+        if queued:
+            Display.info(f"Removed {len(queued)} items from the queue. They stay unlisted")
+        return len(queued)
+
+    def cancel_all(self):
+        """Empty the queue and stop the running listing after its current copy."""
+        self.stop_queue()
+        for item in self.items:
+            self.cancel_listing(item)
+
+    async def take_off_sale(self, item):
+        """Take every own copy of the item off sale and return how many there were."""
+        async with self.action_lock:
+            listing = self.listings.get(item.id)
+            if listing and listing.pending:
+                raise ValueError("Cancel the listing in progress first")
+            count = 0
+            async with aclosing(item.take_off_sale()) as copies:
+                async for copy in copies:
+                    count += 1
+                    Display.success(f"Took {item.name} ({copy.instance_id}) off sale")
+            # The item can be sold again, now and in the next run.
+            self.listings.pop(item.id, None)
+            self.seen.discard(item.id)
+            return count
+
+    async def plan_batch(self, count, stop=None, progress=None):
+        """Load up to `count` unsold items with a price, starting with the current one."""
+        planned, position = [], self.current_index
+        while len(planned) < count and not (stop and stop.is_set()):
+            try:
+                if not await self._load_position(position):
+                    break
+            except RobloxError as error:
+                if not planned:
+                    raise
+                Display.error(f"Stopped loading items: {error}")
+                break
+            item = self.items[position]
+            position += 1
+            if item.price_to_sell is not None and item.id not in self.blacklist and item.id not in self.listings:
+                planned.append(item)
+            if progress:
+                progress(len(planned))
+        return planned
+
+    async def sell_batch(self, entries, report):
+        """Queue (item, price) pairs the user has confirmed. Nothing is queued if any of them has changed since."""
+        async with self.action_lock:
+            if self.done or self._advance_pending:
+                raise ValueError("The current item has changed. Review the list again")
+            for item, price in entries:
+                if item.price_to_sell != price or item.id in self.blacklist or item.id in self.listings:
+                    raise ValueError(f"{item.name} has changed. Review the list again")
+            for item, _ in entries:
+                self._queue_listing(item, report)
+            if self.current.id in self.listings:
+                self._advance_pending = True
+                self.request_panel_advance()
+
+    async def apply_action(self, item, action, price=None, *, report=None):
+        async with self.action_lock:
+            from_panel = report is not None
+            at_front = not self.done and item is self.current
+            if self.get_item(item.id) is not item or (not from_panel and not at_front):
+                return False
+            if at_front and self._advance_pending:
+                if from_panel:
+                    self.request_panel_advance()
+                elif self._advance_task is None or self._advance_task.done():
+                    await self._advance()
+                return False
+            previous = self.listings.get(item.id)
+            if previous and (previous.pending or (previous.count and previous.completed)):
+                return False
+            if action in ("price", "sell") and item.price_floor is None:
+                raise RobloxError(f"Waiting for a resale quote for {item.name}")
+            if action == "price":
+                if type(price) is not int or price < item.price_floor:
+                    raise ValueError(f"Minimum listing price is {item.price_floor} Robux")
+                item.price_to_sell = price
+                return True
+
+            if action == "sell":
+                if item.id in self.blacklist:
+                    raise ValueError(f"{item.name} is blacklisted")
+                if item.price_to_sell is None or item.price_to_sell < item.price_floor:
+                    raise ValueError(f"Enter a price of at least {item.price_floor} Robux")
+                if from_panel:
+                    self._queue_listing(item, report)
+                else:
+                    await self._list_now(item)
+            elif action == "blacklist":
+                self.blacklist.add(item.id)
+            elif action == "unblacklist":
+                self.blacklist.discard(item.id)
+                return True
+            elif self.save_progress and action == "skip":
+                self.seen.add(item.id)
+            if at_front:
+                self._advance_pending = True
+                if from_panel:
+                    self.request_panel_advance()
+                else:
+                    await self._advance()
+            return True
 
     async def start_selling(self):
-        for i in range(2):
-            for task in self.fetch_item_info(step_index=i):
-                await task
+        finished = True
+        if self.auto_sell:
+            with self.console.busy("Selling automatically. Press Ctrl+C to stop"):
+                await self._auto_selling()
+        else:
+            self.prefetch_next_item()
+            finished = await self.console_panel.run()
+            with self.console.busy(lambda: f"Finishing listings: {self.pending_listings} left"):
+                await asyncio.gather(*self._listing_tasks)
+        Display.success(f"Listed {self.total_sold} copies")
+        if not finished:
+            return
+        if self.save_progress and self.seen:
+            if await self._ask_reset():
+                return
+        if self.buy_webhook:
+            await self.console.choose("Watching for purchases", [Option("quit", "Exit")])
 
-        if self.auto_sell: await self._auto_sell_items()
-        else: await self._manual_selling()
+    async def _auto_selling(self):
+        failures = 0
+        while not self.done:
+            item = self.current
+            action = "pass" if failures or item.price_to_sell is None else "sell"
+            if item.price_to_sell is None and not failures:
+                Display.skipping(f"No reseller price for {item.name}. Set a price in manual mode.")
+            try:
+                await self.apply_action(item, action)
+                failures = 0
+            except AccountError:
+                raise
+            except (ValueError, RobloxError) as error:
+                # Leave a failed item for a later run. Stop once moving on keeps failing too.
+                failures += 1
+                if failures == 3:
+                    raise
+                Display.error(f"{item.name}: {error}")
 
-        Tools.clear_console()
-        await Display.custom(
-            f"Sold [g{self.total_sold}x] items",
-            "done", Color(207, 222, 0))
-
-        clear_items = await Display.input(f"Do you want to reset your selling progress? (Y/n): ")
-
-        if clear_items.lower() == "y":
+    async def _ask_reset(self):
+        if await self.console.choose("All items are done. Show the processed ones again next time?", [
+            Option("keep", "No, keep my progress"), Option("reset", "Yes, reset saved progress"),
+        ]) == "reset":
             self.seen.clear()
-            Display.success("Cleared your limiteds selling progress")
-            Tools.exit_program()
+            Display.success("Cleared selling progress")
+            return True
+        return False
 
-    async def sell_item(self):
-        await Display.custom(
-            f"Selling [g{len(self.current.collectibles)}x] of [g{self.current.name}] items...",
-            "selling", Color(255, 153, 0))
+    async def refresh_item(self, item):
+        async with self.action_lock:
+            listing = self.listings.get(item.id)
+            if listing and listing.pending:
+                raise ValueError("Prices cannot change while the item is being listed")
+            await item.fetch_collectibles()
+            await item.prepare(self.under_cut_amount, self.under_cut_type)
+        Display.info(f"{item.name}: prices updated, yours is {item.display_value(item.price_to_sell)}")
 
-        sold_amount = await self.current.sell_collectibles(
-            skip_on_sale=self.skip_on_sale,
-            skip_if_cheapest=self.skip_if_cheapest,
-            verbose=True
-        )
-
-        if sold_amount is not None:
-            self.total_sold += sold_amount
-
-            if self.sale_webhook and sold_amount > 0:
-                asyncio.create_task(self.send_sale_webhook(self.current, sold_amount))
-
-        if self.save_progress:
-            self.seen.add(self.current.id)
-
-        self.next_item()
-
-    async def _auto_sell_items(self):
-        while not self.done:
-            await self.sell_item()
-            await asyncio.sleep(0.5)
-
-    async def _manual_selling(self):
-        while not self.done:
-            await self.update_console()
-            choice = (await aioconsole.ainput()).strip()
-
-            match choice:
-                case "1":
-                    if self.selling:
-                        Display.error("This item is already being sold")
-                        await asyncio.sleep(0.7)
-                        continue
-
-                    with self.selling:
-                        await self.sell_item()
-
-                        if self.control_panel is not None:
-                            asyncio.create_task(self.control_panel.update_message(self.control_panel.make_embed()))
-                case "2":
-                    new_price = await Display.input(f"Enter the new price you want to sell: ")
-
-                    if not new_price.isdigit():
-                        Display.error("Invalid price amount was provided")
-                        await asyncio.sleep(0.7)
-                        continue
-                    elif int(new_price) < 0:
-                        Display.error("Price can not be lower than 0")
-                        await asyncio.sleep(0.7)
-                        continue
-
-                    self.current.price_to_sell = int(new_price)
-
-                    Display.success(f"Successfully set a new price to sell! ([g${self.current.price_to_sell}])")
-                case "3":
-                    self.blacklist.add(self.current.id)
-                    self.next_item()
-
-                    Display.success(f"Successfully added [g{self.current.name} ({self.current.id})] into a blacklist!")
-                case "4":
-                    if self.save_progress:
-                        self.seen.add(self.current.id)
-
-                    self.next_item()
-                    Display.skipping(
-                        f"Skipped [g{len(self.current.collectibles)}x] collectibles")
-                case _:
-                    continue
-
-            await asyncio.sleep(0.7)
-
-    async def __fetch_items(self) -> AsyncGenerator:
-        Display.info("Loading your inventory")
-        user_items = await AssetsLoader(get_user_inventory, ITEM_TYPES.keys()).load(self.auth)
-        if not user_items:
-            Display.exception("You dont have any limited UGC items")
-
-        item_ids = [str(asset["assetId"]) for asset in user_items]
-
-        Display.info("Loading items thumbnails")
-        items_thumbnails = await AssetsLoader(get_assets_thumbnails, item_ids, 100).load(self.auth)
-
-        Display.info(f"Found {len(user_items)} items. Checking them...")
-        items_details = await AssetsLoader(get_items_details, item_ids, 120).load(self.auth)
-
-        for item_info in zip(user_items, items_details, items_thumbnails):
-            yield item_info
-
-    async def _load_items(self) -> None:
-        if self.loaded_time is not None:
-            return Display.exception("You have already loaded items")
-
-        Display.info("Getting current limiteds cap")
-        items_cap = await get_current_cap(self.auth)
-
-        ignored_items = list(self.seen | self.blacklist | self.not_resable)
-
-        async for item, item_details, thumbnail in self.__fetch_items():
-            item_id = item["assetId"]
-
-            if (
-                item_id in ignored_items
-                or item_details["creatorTargetId"] in self.creators_blacklist
-            ):
-                continue
-
-            item_obj = self.get_item(item_id)
-
-            if item_obj is None:
-                asset_cap = items_cap[ITEM_TYPES[item_details["assetType"]]]["priceFloor"]
-                sell_price = define_sale_price(self.under_cut_amount, self.under_cut_type,
-                                               asset_cap, item_details["lowestResalePrice"])
-
-                item_obj = Item(
-                    item, item_details,
-                    price_to_sell=sell_price,
-                    thumbnail=thumbnail,
-                    auth=self.auth
-                )
-                self.add_item(item_obj)
-
-            item_obj.add_collectible(
-                serial=item["serialNumber"],
-                item_id=item["collectibleItemId"],
-                instance_id=item["collectibleItemInstanceId"]
-            )
-
-        if not self.items:
-            Display.error(f"You dont have any limiteds that are not in[g blacklist/] directory")
-            clear_items = await Display.input(f"Do you want to reset your selling progress? (Y/n): ")
-
-            if clear_items.lower() == "y":
-                self.seen.clear()
-                Display.success("Cleared your limiteds selling progress")
-                Tools.exit_program()
-
-        if self.keep_serials or self.keep_copy:
-            for item in self.items:
-                if len(item.collectibles) <= self.keep_copy:
-                    self.remove_item(item.id)
-                    continue
-
-                for col in item.collectibles:
-                    if col.serial > self.keep_serials:
-                        col.skip_on_sale = True
-
-        if not self.items:
-            not_met = []
-
-            if self.keep_copy: not_met.append(f"{self.keep_copy} copies or higher")
-            if self.keep_serials: not_met.append(f"{self.keep_serials} serial or higher")
-
-            list_requirements = ", ".join(not_met)
-            return Display.exception(f"You dont have any limiteds with {list_requirements}")
-
-        self.loaded_time = datetime.now()
-
-    async def update_console(self) -> None:
-        Tools.clear_console()
-        Display.main()
-
-        item = self.current
-
-        data = {
-            "Info": {
-                "Discord Bot": define_status(self.discord_bot),
-                "Save Items": define_status(self.save_progress),
-                "Under Cut": f"-{self.under_cut_amount}{'%' if self.under_cut_type == 'percent' else ''}",
-                "Total Blacklist": f"{len(self.blacklist)}"
-            },
-            "Current Item": {
-                "Name": item.name,
-                "Creator": item.creator_name,
-                "Price": f"{item.price:,}",
-                "Quality": f"{item.quantity:,}",
-                "Lowest Price": item.define_lowest_resale_price(),
-                "Price to Sell": f"{item.price_to_sell:,}",
-                "RAP": item.define_recent_average_price(),
-                "Latest Sale": item.define_latest_sale()
-            }
-        }
-
-        Display.sections(data)
-        await Display.custom("[1] - Sell | [2] - Set Price | [3] - Blacklist | [4] - Skip\n> ",
-                             "input", BaseColors.gray, end="")
-    
-    async def send_sale_webhook(self, item: Item, sold_amount: int) -> None:
-        embed = discord.Embed(
-            color=2469096,
-            timestamp=datetime.now(),
-            description=f"**Item name: **`{item.name}`\n"
-                        f"**Sold amount: **`{sold_amount}`\n"
-                        f"**Sold for: **`{item.price_to_sell}`",
-            title="A New Item Went on Sale",
-            url=item.link
-        )
-        embed.set_footer(text="Were sold at")
-        
-        data = {
-            "content": self.user_to_ping,
-            "embeds": [embed.to_dict()]
-        }
-
-        async with ClientSession() as session:
-            async with session.post(self.sale_webhook_url, json=data) as response:
-                if response.status == 429:
-                    await asyncio.sleep(30)
-                    await self.send_sale_webhook(item, sold_amount)
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *_):
-        tasks = (
-            self.auth.close_session(),
-            self.control_panel.message.delete() if self.control_panel else None
-        )
-
-        await asyncio.gather(*filter(None, tasks))
+    async def send_sale_webhook(self, item, count):
+        embed = discord.Embed(title="Item listed for resale", url=item.link,
+                              description=f"{item.name} · {count} copies at {item.price_to_sell} Robux each")
+        try:
+            await send_webhook(self.sale_webhook_url, {"content": self.user_to_ping, "embeds": [embed.to_dict()]})
+        except (aiohttp.ClientError, RuntimeError, asyncio.TimeoutError) as error:
+            Display.error(f"Listing notification failed ({type(error).__name__})")
 
 
-async def main() -> None:
-    Display.info("Setting up everything...")
-
-    Display.info("Checking for updates")
-    if await check_for_update(RAW_CODE_URL, VERSION):
-        await Display.custom(
-            "Your code is outdated. Please update it from github",
-            "new", Color(163, 133, 0), exit_after=True)
-
-    Display.info("Loading config")
-    config = load_file("config.json")
-
-    Display.info("Loading data assets")
-    blacklist = FileSync("blacklist/blacklist.json")
-    seen = FileSync("blacklist/seen.json")
-    not_resable = FileSync("blacklist/not_resable.json")
-
-    auto_seller = AutoSeller(config, blacklist, seen, not_resable)
-
-    try:
-        await auto_seller.start()
-    except:
-        return Display.exception(f"Unknown error occurred:\n\n{format_exc()}")
+async def main():
+    if not (ROOT / "config.json").exists():
+        shutil.copyfile(ROOT / "config.example.json", ROOT / "config.json")
+        raise ValueError("Created config.json. Put your Roblox cookie into Cookie and start AutoSeller again")
+    config = load_file(ROOT / "config.json")
+    seller = AutoSeller(config, FileSync(ROOT / "blacklist/blacklist.json"), FileSync(ROOT / "blacklist/seen.json"),
+                        create_console(), CookieFile(ROOT / "config.json"))
+    await seller.start()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
-
-"""
-    ___     __      ___       _  _       _  _          _    _         _         ___          _  _       ____       ___        ____   
-   F _ ",   FJ     F __".    FJ  L]     F L L]        F L  J J       /.\       F __".       FJ  L]     F ___J     F _ ",     F ___J  
-  J `-' |  J  L   J (___|   J |  | L   J   \| L      J J .. L L     //_\\     J (___|      J |__| L   J |___:    J `-'(|    J |___:  
-  |  __/F  |  |   J\___ \   | |  | |   | |\   |      | |/  \| |    / ___ \    J\___ \      |  __  |   | _____|   |  _  L    | _____| 
-  F |__/   F  J  .--___) \  F L__J J   F L\\  J      F   /\   J   / L___J \  .--___) \     F L__J J   F L____:   F |_\  L   F L____: 
- J__|     J____L J\______J J\______/F J__L \\__L    J___//\\___L J__L   J__L J\______J    J__L  J__L J________L J__| \\__L J________L
- |__L     |____|  J______F  J______F  |__L  J__|    |___/  \___| |__L   J__|  J______F    |__L  J__| |________| |__|  J__| |________|
-                                                                                                                                     
-
-%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%#**##***%%%%%%%%%%%%%%%%%%%%%%%%%@@@@@@@@@@@@@@@@@@@@@@@@@@@
-%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%##*+=-:::::::::-----=+*##%%%%%%%%%%%%%%%%@@@@@@@@@@@@@@@@@@@@@@@
-%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%##+=--:::::::::::::::::::::::::-+*##%%%%%%%%%%%%%@@@@@@@@@@@@@@@@@@@@
-%%%%%%%%%%%%%%%%%%%%%%%%%%#**+=-:::::::::::::::::::::::::::::::::::-=**#%%%%%%%%%%%%%%@@@@@@@@@@@@@%
-######%%%%%%%%%%%%%%%%%##+=-:::::::::::::::::::::::::::::::::::::::::::=*#%%%%%%%%%%%%%%%%%%%%%%%%%%
-##########%%%%%%%%###*+=-::::::::::::::::::::::::::::::::::::::::::::::::-*#%%%%%%%%%%%%%%%%%%%%%%%%
-##############%%###+=----::::::::::::::::::::::::::::::::::::::::::::::::::-*#%%%%%%%%%%%%%%%%%%%%%%
-#################*=------------:----:::::::::::::::::::::::::::::::::::::::::-*#%%%%%%%%%%%%%%%%%%%%
-################*+=------------------------------:::::::::::::::::::::::::::::-*#%%%%%%%%%%%%%%%%%%%
-##############+=====------------------------------:::::::::::::::::::::::::::::=##%%%%%%%%%%%%%%%%%%
-############*=----===--------------=======------------:::::::::::::::::::::::::-*###%%%%%%%%%%%%%%%%
-##########*+------====-------===================---------::----:::::---::::::::-+######%%%%%%%%%%%%%
-#########*=--------====-===========+++++++****++===------------------=---:::::::=*#########%%%%%%%%%
-########+--------============+++++++++*###%@@@%#*+=====--------=++======---:::::=*###########%%%%%%%
-#######+=--------=============+++++++++%%%@@@@@@@#**++===-----=*#==+++===---:::-+*##############%%%%
-######+=---------=====------===========+*#%@@@@@@@@%%#**+++++*%@%#*##*++====---=+**##############%%%
-#####*==---------====------------=========+*#%%%%%%%%%#*******#%@@%%#**++++====--=+*################
-####*+==--------=====--------------=============+=++++*****#######%%#####***++===-=+***#############
-###*+===--------=====----------------================++*#%###%%###*******###**++===--+***###########
-##*====--------=====-------------------================+##**#######%%%%#####***++==--=+****#########
-##*======------====----==-=======------=================+**######%%%%%%%%%%%%%%#*#*=::-=+***########
-##+=======---======--------------==------=======------====++****###%%%%%##%%%@@%#+=-:::-+****#######
-#*+===============----------------==--------------=----====++***###%%%%%%%%#+--:::::::::-+****######
-#*+=========+=====------=====-------------------==--------===+****#**++----::::::::::::::-+*****####
-*+====================------------------------==----------===+++++++==----::::::::::::::::-+*****###
-+=========++++=========--=-----=--------------===----------=+++=======---:::::::::::::::::-=******##
-+==+++===+*++==--===============-----------------==---------++==+====-----:::::::::::::::::-+******#
-++++++++++*+++=====================----======---==----------====+==-----::::::::::::::::::::=+*****#
-+++=====++++++=+==================================--==---------====----:::::::::::::::::::::-+******
-++++====++**+++++++======++====++===============----==----------===----:::::::::::::::::::::-=+*****
-+++++++++****+==++++=====+++==++++===============-====-----------------:::::::::::::::::::::-=+*****
-**++++++****++++++++=======+++=+++========++===========----------------::::::::::::::::::::::=+*****
-**+*********++=++++++=======++++++=======================---------------::::::::::::::::::::-=++****
-**++++*+*****++*++*++++==========+================----=====-------------::::::::::::::::::::-=+*****
-**++++++*##***+++++=+++++=================---=======----===--------------::::::::::--::::::::=+*****
-********###***++==+++=++++======+=========-=---===---------=--------------:::::::::--:::::::-=+*****
-***+*****###**+++++=+==++++========++=+++====--===--===----==-------------::::::::--::::::::-++*****
-*********#####*+++*+++++++++==========++++=========-------------------------::-::--::::::::-=+******
-*********######++*+++++=++=+=========================------------------------------:::::::--+++*****
-*********######*****++++++++++++======================-----------------------------:::::::-=++++****
-*******#########******+*+=+++++++++=++=++====================---------------------:::::::-=++++++***
-*****############*+******+++++++++++++==+====================-------------------------:::-=+++++++**
-******############***#***++===+==+==+==========================-----------------------:--=+++++++++*
-******#############**##****+==+++++++====+++++===-==============------------------------=+++++++++++
-*******##########%%#****##****++++++++=+=+++=+==============---===---------------------=++++++++++++
-********###%%%%###%%%##*********++++++++++++==+====================---==--------------=+++++++++++++
-**********#%%%%%%#%%%%%##***+****+++++++==+++===----======+++++========-------------=+++++++++++++++
-***********##%%%%%%#%%%%%%####*****++++*++=+++++=======+++++++=====----======-----==++++++++++++++++
-************##%%%%%%%#%%%%%%%%######******++**++******+++++++=====----====-----===++++++++++++++*+++
-**************#%%%%%%%%%%%%%%%%%%%%%%%#########*#**#**+++++=+===================+++++++++++++++*****
-*********####**##%%%%%%%%%%%%%%%%%%%%%%%%%%%###***++++++==++==++==============+++++++++*************
-###################%%%@@@%%%%%%%##########*******++++++=++++++++++=========+++**********************
-%%%%%%%%%%%#%%%#%%%%%%%%@@@@@@@@%%##%##*##*****##**++++++++***++++++++++++**************************
-%%%%%%%%%%%%%%%%%%%%%%%%%%@@@@@@@@@@%%%%%@%########***************++++****************************##
-%%%%%%%%%%%%%%@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@%%%%%%%%%%##########********************************###
-"""
-
+    try:
+        asyncio.run(main())
+    except (KeyboardInterrupt, ConsoleExit):
+        raise SystemExit("Stopped") from None
+    except (ValueError, OSError, RobloxError, discord.DiscordException, EOFError) as error:
+        raise SystemExit(str(error) or type(error).__name__) from None
