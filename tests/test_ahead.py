@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 from core.roblox.client import AccountError, Auth, RobloxError
 from core.roblox.item import Item
-from core.screens.panel import LOADED, SKIPPED, WAITING, ConsolePanel
+from core.screens.panel import LOADED, WAITING, ConsolePanel
 from tests.test_selling import Market, SellerCase
 
 CDN = "https://tr.rbxcdn.com/picture.png"
@@ -322,18 +322,37 @@ class ProgressTests(SellerCase):
             await seller._advance_task
         seller.queue.listings[4].pending, seller.queue.listings[4].error = False, "HTTP 500"
         lengths, line = self.bar(160)
-        self.assertEqual(lengths, [5, 5, 5, 5, 5, 15])
+        self.assertEqual(lengths, [5, 5, 5, 5, 20])  # The skipped item has no part.
         self.assertTrue(line.endswith(
-            "Item 5 of 8 · 4 left · 1 listed · 1 in the queue · 1 failed · 1 skipped · 1 loaded · 3 not loaded"), line)
+            "Item 5 of 8 · 4 left · 1 listed · 1 in the queue · 1 failed · 1 loaded · 3 not loaded"), line)
         parts = seller.console_panel._progress(type(self.console.dimensions)((160, 50)), seller.current)
         colours = [style for part, style in parts if part.strip() and not part.strip("━")]
         names = [style for part, style in parts if re.match(r"\d+ (?!left)", part)]
-        self.assertEqual((colours, len(set(colours))), (names, 6))
+        self.assertEqual((colours, len(set(colours))), (names, 5))
         for columns in (60, 80, 100, 120):
             lengths, line = self.bar(columns)
             self.assertEqual(sum(lengths), max(12, columns // 4))
             self.assertLessEqual(len(line), columns - 1)
-        self.assertIn("  1 listed", self.bar(120)[1])
+        self.assertIn("  Item 5 of 8", self.bar(120)[1])
+        self.assertIn("  1 listed", self.bar(100)[1])
+
+    async def test_skipped_and_blacklisted_items_are_not_on_the_bar(self):
+        seller = await self.load(market=Market(count=6))
+        for action in ("blacklist", "skip", "sell", "sell"):
+            await seller.apply_action(seller.current, action, report=self.report)
+            await seller._advance_task
+        await self.settle()
+        for failed in (3, 4):
+            seller.queue.listings[failed].count, seller.queue.listings[failed].error = 0, "HTTP 500"
+            seller.seen.discard(failed)
+        ending = "Item 5 of 6 · 2 left · {}1 loaded · 1 not loaded"
+        self.assertTrue(self.bar(160)[1].endswith(ending.format("2 failed · ")), self.bar(160)[1])
+        # Giving up on a failed item takes it off the bar too.
+        await seller.apply_action(seller.items[2], "blacklist", report=self.report)
+        await seller.apply_action(seller.items[3], "skip", report=self.report)
+        lengths, line = self.bar(160)
+        self.assertTrue(line.endswith("  " + ending.format("")), line)
+        self.assertEqual((lengths, self.styles()), ([20, 20], [LOADED, WAITING]))
 
     async def test_more_items_make_the_parts_narrower_and_not_the_bar_longer(self):
         seller = await self.load(market=Market(count=60))
@@ -361,7 +380,7 @@ class ProgressTests(SellerCase):
             await seller._advance_task
             if not seller.done:
                 self.assertIn(self.styles()[-1], (LOADED, WAITING), seller.left_count)
-        self.assertEqual((seller.left_count, self.bar(160)[0], self.styles()), (0, [40], [SKIPPED]))
+        self.assertEqual((seller.left_count, self.bar(160)[0], self.styles()), (0, [40], [WAITING]))
 
     async def test_items_without_copies_leave_the_total(self):
         market = Market(count=3)

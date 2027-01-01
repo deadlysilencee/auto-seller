@@ -26,7 +26,7 @@ FIRST, NOT_FIRST = "\x1b[1;38;2;20;20;20;48;2;80;200;100m", "\x1b[1;38;2;20;20;2
 PROGRESS_MIN_WIDTH, PROGRESS_MAX_WIDTH = 12, 40
 UNKNOWN_WIDTH = 3
 # Colours of the progress bar. The last one is dark enough for its empty part, and light enough to read.
-SKIPPED, LOADED, WAITING = "\x1b[38;2;200;200;200m", "\x1b[38;2;80;160;235m", "\x1b[38;2;100;100;100m"
+LOADED, WAITING = "\x1b[38;2;80;160;235m", "\x1b[38;2;100;100;100m"
 SCREEN_KEYS = {"a": "activity", "s": "settings"}
 
 
@@ -129,14 +129,17 @@ class ConsolePanel:
         return rows
 
     def _states(self):
-        """Count the items of this run by state, in the order of the progress bar, with the name and colour of each."""
+        """Count the items of this run by state, in the order of the progress bar, with the name and colour of each.
+
+        Items the user skips or blacklists are not part of the bar, even if listing them failed before.
+        """
         seller = self.seller
-        done = [listing for listing in seller.queue.listings.values() if not listing.pending]
-        listed = sum(listing.count > 0 for listing in done)
-        failed = sum(bool(listing.error) and not listing.count for listing in done)
+        done = {item_id: listing for item_id, listing in seller.queue.listings.items() if not listing.pending}
+        listed = sum(listing.count > 0 for listing in done.values())
+        failed = sum(bool(listing.error) and not listing.count and item_id not in seller.blacklist
+                     and item_id not in seller.seen for item_id, listing in done.items())
         left, waiting, queued = seller.left_count, seller.inventory.pending_count, seller.queue.pending_count
         states = ((listed, "listed", GREEN), (queued, "in the queue", ACCENT), (failed, "failed", RED),
-                  (seller.inventory.total - left - listed - queued - failed, "skipped", SKIPPED),
                   (left - waiting, "loaded", LOADED), (waiting, "not loaded", WAITING))
         return [state for state in states if state[0] > 0]
 
@@ -161,6 +164,8 @@ class ConsolePanel:
         dots = "·" * (UNKNOWN_WIDTH if loading else 0)
         lengths = self._share([count for count, *_ in states], width - len(dots))
         bar = [("━" * length, style) for length, (_, _, style) in zip(lengths, states)]
+        if not bar:  # Everything was skipped.
+            bar = [("━" * (width - len(dots)), WAITING)]
         return [("  ", ""), *bar, *([(dots, YELLOW)] if dots else []), ("  ", ""), *text]
 
     @staticmethod

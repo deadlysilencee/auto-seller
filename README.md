@@ -7,7 +7,7 @@ Sells your Roblox Limiteds for you. auto-seller checks the current offers, sugge
 ## Features
 
 - The first item opens while the rest of the inventory is still loading.
-- The next items and their pictures load in advance, so after Sell the next one opens at once. Listings run in a queue, and a bar shows in colours how many items are listed, queued, failed, skipped and loaded.
+- The next items and their pictures load in advance, so after Sell the next one opens at once. Listings run in a queue, and a bar shows in colours how many items are listed, queued, failed and loaded.
 - Your own offer on each item: its price, whether it comes first, and how far it is from the lowest one.
 - Labels for Limited and UGC Limited items.
 - Price suggestions based on the lowest offer and the average price. It never undercuts your own listing.
