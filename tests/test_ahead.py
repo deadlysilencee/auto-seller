@@ -6,6 +6,8 @@ from time import monotonic
 from unittest.mock import AsyncMock, patch
 
 from core.clients import Auth, RobloxError
+from core.console import DIM
+from core.console_panel import EMPTY, READY
 from core.instances import Item
 from tests.test_selling import Market, SellerCase
 
@@ -184,6 +186,10 @@ class ProgressTests(SellerCase):
         line = self.seller.console_panel._progress(type(self.console.dimensions)((columns, 50)), self.seller.console_panel.item)
         return [len(part) for part, *_ in line if part and not part.strip("━")], text(line)
 
+    def styles(self):
+        line = self.seller.console_panel._progress(self.console.dimensions, self.seller.console_panel.item)
+        return [style for part, style, *_ in line if part and not part.strip("━")]
+
     async def test_progress_counts_listed_queued_skipped_and_remaining_items(self):
         seller = await self.load(market=Market(count=8))
         self.assertEqual(self.bar()[0], [40])
@@ -205,8 +211,19 @@ class ProgressTests(SellerCase):
             await seller.apply_action(seller.current, "skip", report=self.report)
             await seller._advance_task
             if not seller.done:
-                self.assertEqual(len(self.bar()[0]), 2, seller.left_count)
-        self.assertEqual((seller.left_count, self.bar()[0]), (0, [40]))
+                self.assertEqual(self.styles()[-1], EMPTY, seller.left_count)
+        self.assertEqual((seller.left_count, self.bar()[0], self.styles()), (0, [40], [DIM]))
+
+    async def test_loaded_items_are_shown_on_the_bar(self):
+        seller = await self.load(market=Market(count=60))
+        self.assertNotIn("loaded", self.bar()[1])
+        seller.load_ahead()
+        await seller._ahead_task
+        self.assertEqual((self.bar()[0], self.styles()), ([27, 13], [READY, EMPTY]))
+        self.assertIn("Item 1 of 60 · 60 left · 40 loaded · listed so far: 0", self.bar()[1])
+        # The bar itself is more useful than the number in a small window.
+        self.assertNotIn("loaded", self.bar(60)[1])
+        self.assertEqual(self.styles(), [READY, EMPTY])
 
     async def test_items_without_copies_leave_the_total(self):
         market = Market(count=3)

@@ -153,6 +153,11 @@ class AutoSeller(ConfigLoader):
         return len(self._pending_items) + sum(item.id not in self.listings for item in ahead)
 
     @property
+    def ready_count(self):
+        """How many items after the current one are loaded."""
+        return sum(item.id not in self.listings for item in self.items[self.current_index + 1:])
+
+    @property
     def advancing(self):
         return self._advance_pending
 

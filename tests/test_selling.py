@@ -383,7 +383,8 @@ class ConsoleSellingTests(SellerCase):
         panel = seller.console_panel
         self.console._screens[None] = panel.view, True
         for (columns, lines), picture, chart in (((120, 30), True, True), ((100, 30), False, True), ((80, 30), True, False),
-                                                 ((80, 45), True, True), ((60, 20), False, False)):
+                                                 ((80, 45), True, True), ((60, 20), False, False),
+                                                 ((130, 34), True, True), ((180, 42), True, True), ((180, 70), True, True)):
             with self.subTest(columns=columns, lines=lines):
                 self.console.dimensions = type(self.console.dimensions)((columns, lines))
                 rows = ["".join(text for text, *_ in line) for line in panel.view(self.console.size())]
@@ -399,5 +400,29 @@ class ConsoleSellingTests(SellerCase):
                 Display.sink = None
                 task.cancel()
                 self.assertLessEqual(len(self.console._last_lines), lines)
-                for text in ("Price", "Sell for 120 Robux", "Exit", "Hat 1"):
+                for text in ("Price", "Sell for 120 Robux", "Exit", "Hat 1", *(["AutoSeller"] if lines >= 30 else [])):
                     self.assertIn(text, shown)
+
+    async def test_chart_uses_the_room_next_to_the_header(self):
+        seller = await self.load()
+        seller.current.picture = [[("#" * 22, "")] for _ in range(11)]
+
+        def rows(lines, columns=160):
+            self.console.dimensions = type(self.console.dimensions)((columns, lines))
+            return ["".join(text for text, *_ in line) for line in seller.console_panel.view(self.console.size())]
+
+        def place(shown):
+            heading = next(number for number, row in enumerate(shown) if "180 days" in row)
+            return heading, next(number for number, row in enumerate(shown) if "01" in row and "/01" in row) - heading - 1
+        shown = rows(42)
+        self.assertRegex(shown[1], r"AutoSeller v.*Settings \(S\).*Average price by day .* 180 days")
+        self.assertEqual(place(shown), (1, 16))
+        self.assertEqual([place(rows(lines)) for lines in (30, 50, 90)], [(1, 9), (1, 24), (1, 30)])
+        seller.cookie_expired = True  # This message is wider than the room on the left.
+        shown = rows(42)
+        self.assertTrue(shown[4].endswith("save it"))
+        self.assertEqual(place(shown), (5, 14))
+        seller.cookie_expired = False
+        # Without the picture the line with the account needs the whole width.
+        seller.current.picture = None
+        self.assertEqual(place(rows(42))[0], 3)

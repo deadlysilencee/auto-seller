@@ -5,7 +5,7 @@ from functools import partial
 from .activity import ActivityScreen
 from .chart import JUMP, PERIODS, TextChart
 from .clients import RobloxError
-from .console import ACCENT, BOLD, BUTTON, DIM, GREEN, RED, YELLOW, Click, NumberField, Option, pad
+from .console import ACCENT, BOLD, BUTTON, DIM, GREEN, RED, YELLOW, Click, NumberField, Option, cells, pad
 from .constants import TITLE, VERSION
 from .settings import SettingsScreen
 from .utils import define_status
@@ -14,10 +14,11 @@ from .visuals import Display
 # Picture size in console cells, and the smallest windows where it fits with the menu and messages.
 PICTURE_WIDTH, PICTURE_HEIGHT = 22, 11
 PICTURE_MIN_COLUMNS, PICTURE_MIN_LINES = 78, 30
+ROOMY_LINES = 34
 CARD_WIDTH = 48
 CHART_MIN_WIDTH, CHART_MAX_WIDTH = 36, 98
 # Rows for the price line. Around it are four more: the heading, the dates, the sales and the facts.
-CHART_MIN_ROWS, CHART_MAX_ROWS = 5, 12
+CHART_MIN_ROWS, CHART_MAX_ROWS = 5, 30
 # Typing a price takes one key too few easily, so ask before selling far below the lowest offer.
 LOW_PRICE_RATIO = 0.7
 KIND_STYLES = {"UGC Limited": "\x1b[1;38;2;255;255;255;48;2;0;105;170m", "Limited": "\x1b[1;38;2;20;20;20;48;2;235;180;50m"}
@@ -26,6 +27,7 @@ FIRST, NOT_FIRST = "\x1b[1;38;2;20;20;20;48;2;80;200;100m", "\x1b[1;38;2;20;20;2
 PROGRESS_MIN_WIDTH, PROGRESS_MAX_WIDTH = 10, 40
 # Dark enough to read as the empty part of the progress bar.
 EMPTY = "\x1b[38;2;65;65;65m"
+READY = "\x1b[38;2;110;170;200m"
 SCREEN_KEYS = {"a": "activity", "s": "settings"}
 
 
@@ -34,6 +36,10 @@ def _beside(left, right, width):
     height = max(len(left), len(right))
     left, right = ([*block, *[[]] * (height - len(block))] for block in (left, right))
     return [[*pad(a, width), *b] for a, b in zip(left, right)]
+
+
+def _indent(lines):
+    return [[("  ", ""), *line] for line in lines]
 
 
 class ConsolePanel:
@@ -124,9 +130,10 @@ class ConsolePanel:
         return rows
 
     def _progress(self, size, item):
-        """Show how far the run has got: a bar with the listed, queued, skipped and remaining items, and the numbers."""
+        """Show how far the run has got: a bar with the listed, queued, skipped, loaded and other items, and the numbers."""
         seller = self.seller
         total, left, queued = seller.item_count, seller.left_count, seller.pending_listings
+        ready = seller.ready_count
         listed = sum(1 for listing in seller.listings.values() if listing.count and not listing.pending)
         text = [(f"Item {self.page + 1} of {total} · " if item else "", DIM), (f"{left} left", BOLD), (" · ", DIM),
                 (f"listed so far: {seller.total_sold}", GREEN)]
@@ -135,20 +142,24 @@ class ConsolePanel:
         if size is None:
             return [("  ", ""), *text]
         room = size.columns - 5 - sum(len(part) for part, _ in text)
+        note = f" · {ready} loaded"
+        if ready and room - len(note) >= PROGRESS_MIN_WIDTH:
+            text.insert(2, (note, READY))
+            room -= len(note)
         width = min(PROGRESS_MAX_WIDTH, max(PROGRESS_MIN_WIDTH, room))
         parts, used = [], 0
-        for count, style in ((listed, GREEN), (queued, ACCENT), (total - left - listed - queued, DIM)):
+        for count, style in ((listed, GREEN), (queued, ACCENT), (total - left - listed - queued, DIM), (ready, READY)):
             # Even one item is visible, and the bar is full only at the end.
             length = min(max(1, round(count / total * width)), width - used - (1 if left else 0)) if count > 0 else 0
             parts.append(("━" * length, style))
             used += length
         return [("  ", ""), *parts, ("━" * (width - used), EMPTY if left else DIM), ("  ", ""), *text]
 
-    def _layout(self, item, size):
-        """Place the picture, the facts and the chart next to each other as far as the window allows."""
+    def _layout(self, item, size, header):
+        """Place the picture, the facts and the chart next to each other under the header, as the window allows."""
         block = self._card(item)
         if size is None:
-            return block
+            return [*header, [], *_indent(block)]
         chart_room = size.columns - 5 - CARD_WIDTH
         picture = item.picture is not None and size.columns >= PICTURE_MIN_COLUMNS and size.lines >= PICTURE_MIN_LINES
         if item.history:
@@ -157,18 +168,26 @@ class ConsolePanel:
                 picture = False
             if picture:
                 chart_room -= PICTURE_WIDTH + 3
-            if chart_room >= CHART_MIN_WIDTH:
-                # As high as the card or the picture, and higher in windows with room to spare.
-                rows = 6 if size.lines < PICTURE_MIN_LINES else 7 + max(0, size.lines - 36)
-                block = _beside(block, self._chart(item, min(CHART_MAX_WIDTH, chart_room), rows), CARD_WIDTH + 2)
+        width = 2 + CARD_WIDTH
         if picture:
             drawing = item.picture or [[(" " * PICTURE_WIDTH, "")]] * PICTURE_HEIGHT
             block = _beside(drawing, block, PICTURE_WIDTH + 3)
+            width += PICTURE_WIDTH + 3
+        if item.history and chart_room >= CHART_MIN_WIDTH:
+            # The chart begins at the top, next to the header, or below the last line that leaves it no room.
+            top = max((number for number, line in enumerate(header, 1) if sum(cells(text) for text, *_ in line) > width),
+                      default=1)
+            # Lines next to the chart cannot give way in low windows, so leave out the blank one there.
+            left = [*header[top:], *([[]] if size.lines >= ROOMY_LINES else []), *_indent(block)]
+            # As high as the lines on the left, and higher in windows with room to spare.
+            rows = 6 if size.lines < PICTURE_MIN_LINES else 7 + max(0, size.lines - 36)
+            rows += len(left) - len(block)
+            return [*header[:top], *_beside(left, self._chart(item, min(CHART_MAX_WIDTH, chart_room), rows), width + 2)]
         if item.history and chart_room < CHART_MIN_WIDTH and size.columns >= CHART_MIN_WIDTH + 8 \
                 and size.lines >= PICTURE_MIN_LINES + CHART_MIN_ROWS + 5:
             rows = CHART_MIN_ROWS + max(0, size.lines - 43)
             block = [*block, [], *self._chart(item, min(CHART_MAX_WIDTH, size.columns - 6), rows)]
-        return block
+        return [*header, [], *_indent(block)]
 
     def view(self, size):
         """Lines shown above the menu, as (text, style) parts. `size` is None in a plain console."""
@@ -193,7 +212,7 @@ class ConsolePanel:
         if item is None or self._planning:
             return [*lines, [], self._progress(size, None)]
         status = self._status(item)
-        return [*lines, [], *([("  ", ""), *line] for line in self._layout(item, size)), [],
+        return [*self._layout(item, size, lines), [],
                 *([[status]] if status else []), self._progress(size, item)]
 
     # What the user can do
